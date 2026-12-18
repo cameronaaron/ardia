@@ -141,7 +141,8 @@ export async function production(query = clickhouse) {
     multiIf(event = 'app_suspected_dead_click', properties['reason'], event = 'app_slow_frame', '', properties['fps_source']) AS detail,
     if(event = 'app_suspected_dead_click', 0, round(toFloat64OrNull(properties['target_hz']))) AS hz, count(),
     median(toFloat64OrNull(properties['fps'])), quantile(0.95)(toFloat64OrNull(properties['frame_gap_us'])),
-    quantile(0.95)(toFloat64OrNull(properties['work_us']))
+    quantile(0.95)(toFloat64OrNull(properties['work_us'])),
+    if(event != 'app_suspected_dead_click' AND properties['component'] IN ('${components.join("','")}'), properties['component'], '') AS area
     FROM telemetry.events WHERE event IN ('${events.join("','")}') AND timestamp >= now() - INTERVAL 1 HOUR AND timestamp < now()
     AND source = 'ardia-app' AND properties['$environment'] = 'production'
     AND ((event = 'app_suspected_dead_click' AND surface IN ('${clickWindows.join("','")}')
@@ -149,9 +150,9 @@ export async function production(query = clickhouse) {
       OR (event IN ('app_fps_drop','app_slow_frame') AND surface IN ('${windows.join("','")}')
       AND category IN ('${activities.join("','")}') AND hz BETWEEN 10 AND 1000
       AND (event = 'app_slow_frame' OR detail IN ('${sources.join("','")}'))))
-    GROUP BY event, surface, category, detail, hz ORDER BY count() DESC LIMIT 20 BY event`);
+    GROUP BY event, surface, category, detail, hz, area ORDER BY count() DESC LIMIT 20 BY event`);
   const lines = [];
-  for (const [event, window, category, detail, hz, count, fps, gap, work] of rows) {
+  for (const [event, window, category, detail, hz, count, fps, gap, work, area = ""] of rows) {
     const n = Number(count);
     if (!Number.isSafeInteger(n) || n <= 0) continue;
     if (event === "app_suspected_dead_click") {
@@ -159,10 +160,12 @@ export async function production(query = clickhouse) {
       continue;
     }
     if (!windows.includes(window) || !activities.includes(category) || !validHz(hz) || !Number.isFinite(work)) continue;
+    if (area !== "" && !components.includes(area)) continue;
+    const site = area ? `  ${area}` : "";
     if (event === "app_slow_frame") {
-      lines.push(`${category} ${window} ${hz} Hz  ${n} slow frames  p95 work ${ms(work)} ms`);
+      lines.push(`${category} ${window} ${hz} Hz  ${n} slow frames  p95 work ${ms(work)} ms${site}`);
     } else if (event === "app_fps_drop" && sources.includes(detail) && [fps, gap].every(Number.isFinite)) {
-      lines.push(`${category} ${window} ${detail} ${hz} Hz  ${n} drops  median ${fps.toFixed(1)} FPS  p95 gap ${ms(gap)} ms  p95 work ${ms(work)} ms`);
+      lines.push(`${category} ${window} ${detail} ${hz} Hz  ${n} bursts  median ${fps.toFixed(1)} FPS  p95 gap ${ms(gap)} ms  p95 work ${ms(work)} ms${site}`);
     }
   }
   return lines.length ? ["Recorded production events over the last hour", ...lines].join("\n") : "No production FPS drops, slow frames or suspected dead clicks recorded in the last hour.";

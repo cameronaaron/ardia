@@ -168,11 +168,14 @@ test("production uses one bounded aggregate query and displays only validated me
     assert.match(sql, /^SELECT /);
     assert.match(sql, /event IN .*app_fps_drop.*app_slow_frame.*app_suspected_dead_click.*INTERVAL 1 HOUR/);
     assert.match(sql, /LIMIT 20 BY event/);
+    assert.match(sql, /properties\['component'\] IN/);
+    assert.match(sql, /GROUP BY event, surface, category, detail, hz, area/);
     assert.match(sql, /source = 'ardia-app'.*'production'/);
     assert.doesNotMatch(sql, /distinct_id|uuid|url|title/i);
     return [
-      ["app_fps_drop", "settings", "animation", "submitted", 60, "15", 30, 33333, 5100],
-      ["app_slow_frame", "main", "keyboard", "", 120, "12", null, null, 18200],
+      ["app_fps_drop", "settings", "animation", "submitted", 60, "15", 30, 33333, 5100, "settings"],
+      ["app_fps_drop", "main", "animation", "displayed", 120, "3", 60, 16667, 1000, "secret"],
+      ["app_slow_frame", "main", "keyboard", "", 120, "12", null, null, 18200, "omnibox"],
       ["app_suspected_dead_click", "import", "button", "no_dispatch", 0, "2", null, null, null],
       ["app_fps_drop", "main", "secret", "displayed", 120, "10", 60, 16667, 1234],
       ["app_fps_drop", "main", "scroll", "displayed", 120, "secret", 60, 16667, 1234],
@@ -181,8 +184,8 @@ test("production uses one bounded aggregate query and displays only validated me
     ];
   });
   assert.equal(calls, 1);
-  assert.match(output, /animation settings submitted 60 Hz  15 drops  median 30.0 FPS  p95 gap 33.33 ms  p95 work 5.10 ms/);
-  assert.match(output, /keyboard main 120 Hz  12 slow frames  p95 work 18.20 ms/);
+  assert.match(output, /animation settings submitted 60 Hz  15 bursts  median 30.0 FPS  p95 gap 33.33 ms  p95 work 5.10 ms  settings/);
+  assert.match(output, /keyboard main 120 Hz  12 slow frames  p95 work 18.20 ms  omnibox/);
   assert.match(output, /import button no_dispatch  2 suspected dead clicks/);
   assert.equal(output.split("\n").length, 4);
   assert.doesNotMatch(output, /secret/);
