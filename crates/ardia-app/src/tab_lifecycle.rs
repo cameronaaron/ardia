@@ -748,6 +748,10 @@ pub enum MenuSleepConsent {
 }
 
 impl LifecycleBook {
+    pub(crate) fn profile_visited_since_wake(&self, folder: &str) -> bool {
+        self.wake_signal.seen.lock().profiles.contains(folder)
+    }
+
     pub fn boot(&mut self, now: Instant) {
         self.booted_at.get_or_insert(now);
     }
@@ -4716,6 +4720,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_profile_shown_and_hidden_before_the_worker_wakes_still_resets_its_idle_timer() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let world = World::new(0);
         let work = world
             .app
@@ -4730,20 +4735,19 @@ pub(crate) mod tests {
             .expect("profile id");
         let work_folder =
             crate::reconcile::canonical_profile_folder(&world.app.store().snapshot(), &work);
-        let delay = Some(15 * MINUTE_MS);
-        let now = ardia_state::store::now_ms();
+        let delay =
+            crate::idle_profiles::profile_unload_delay(&world.app.store().snapshot().settings);
+        let now = 30 * MINUTE_MS;
         {
             let mut bridge = world.app.bridge.lock();
-            let mut loaded = HashSet::new();
-            loaded.insert(work_folder.clone());
             bridge.lifecycle.profiles.idle.ready(
-                &loaded,
+                &HashSet::from([work_folder.clone()]),
                 &HashSet::new(),
-                now - 30 * MINUTE_MS,
+                0,
                 delay,
             );
         }
-        let wake = std::sync::Arc::new(LifecycleWake::default());
+        let wake = private_wake(&world);
         let _store_watch = world
             .app
             .subscribe_lifecycle_store(std::sync::Arc::clone(&wake));
@@ -4769,17 +4773,26 @@ pub(crate) mod tests {
             !crate::idle_profiles::shown_engine_profiles(&state).contains(&work_folder),
             "the visit is over before the worker reads state"
         );
-        world.app.note_seen_since_wake(&wake, &state, now);
-        world.app.note_profiles_in_use(&state, now);
-        assert!(
-            !world
+        let due = || {
+            world
                 .app
                 .bridge
                 .lock()
                 .lifecycle
                 .profiles
                 .idle
-                .due(&work_folder, now, delay),
+                .due(&work_folder, now, delay)
+        };
+        assert!(due());
+        assert_eq!(
+            world.app.unload_idle_profile(&work_folder, now, true),
+            crate::idle_profiles::UnloadOutcome::Busy("notDue".into()),
+            "the settle retry can run before the worker consumes the visit"
+        );
+        world.app.note_seen_since_wake(&wake, &state, now);
+        world.app.note_profiles_in_use(&state, now);
+        assert!(
+            !due(),
             "a profile shown and hidden between worker wakes must count as recently used"
         );
     }

@@ -357,15 +357,14 @@ impl AppCoordinator {
         if !unloadable(&folder) || in_use.contains(&folder) {
             return UnloadOutcome::Busy("notDue".into());
         }
-        if !self
-            .bridge
-            .lock()
-            .lifecycle
-            .profiles
-            .idle
-            .due(&folder, now, delay)
         {
-            return UnloadOutcome::Busy("notDue".into());
+            let bridge = self.bridge.lock();
+            let lifecycle = &bridge.lifecycle;
+            if !lifecycle.profiles.idle.due(&folder, now, delay)
+                || lifecycle.profile_visited_since_wake(&folder)
+            {
+                return UnloadOutcome::Busy("notDue".into());
+            }
         }
         let Some(engine) = self.engine().filter(|engine| engine.is_started()) else {
             return UnloadOutcome::Busy("profile".into());
