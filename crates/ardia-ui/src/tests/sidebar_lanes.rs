@@ -123,7 +123,7 @@ fn page_to(browser: &Browser, profile: &ProfileId) {
         .position(|p| p == profile)
         .expect("listed");
     crate::sidebar::pager::with_pager(browser.window.as_str(), |pager| {
-        pager.page_to(profile, index, Instant::now(), true)
+        pager.page_to(profile, index, crate::sidebar::motion_clock::now(), true)
     });
     crate::UiHost::dispatch(
         &*browser.host,
@@ -255,6 +255,7 @@ fn a_tab_split_onto_a_pinned_row_takes_the_rows_lane(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_outgoing_profiles_collapsed_group_takes_no_drop(cx: &mut TestAppContext) {
+    let _clock = super::support::SteppedClock::start();
     let browser = Browser::open(cx);
     let g1 = browser.new_tab(cx, "https://g1.test/");
     let g2 = browser.new_tab(cx, "https://g2.test/");
@@ -272,12 +273,14 @@ fn the_outgoing_profiles_collapsed_group_takes_no_drop(cx: &mut TestAppContext) 
     lift_at(&mut visual, from.center());
     move_to(&mut visual, neutral, 2);
     page_to(&browser, &work);
+    crate::sidebar::motion_clock::advance(Duration::from_secs_f64(1. / 120.));
     let mut visual = browser.visual(cx);
     visual.run_until_parked();
     assert!(crate::sidebar::pager::paging(browser.window.as_str()));
     let over = header.center();
     move_to(&mut visual, over, 2);
     move_to(&mut visual, over + point(px(1.), px(0.)), 1);
+    assert!(crate::sidebar::pager::paging(browser.window.as_str()));
     visual.simulate_mouse_up(
         over + point(px(1.), px(0.)),
         MouseButton::Left,
