@@ -11,7 +11,6 @@ use crate::folder_watch::FolderWatcher;
 struct WatchState {
     watcher: Option<Arc<FolderWatcher>>,
     watched: Option<String>,
-    retry_on_install: bool,
     closed: bool,
 }
 
@@ -24,71 +23,44 @@ pub(crate) struct StopHandle(Arc<Mutex<WatchState>>);
 
 impl SyncFolderWatch {
     pub(crate) fn start(&self, engine: &Arc<SyncEngine>) {
-        if self.inner.lock().closed {
-            return;
-        }
+        self.register(engine, || Self::watcher(engine));
+    }
+
+    fn watcher(engine: &Arc<SyncEngine>) -> Arc<FolderWatcher> {
         let weak = Arc::downgrade(engine);
-        let watcher = Arc::new(FolderWatcher::with_changed_paths(
+        Arc::new(FolderWatcher::with_changed_paths(
             Duration::from_millis(50),
             Box::new(move |paths| {
                 if let Some(engine) = weak.upgrade() {
                     engine.note_folder_changed_paths(&paths);
                 }
             }),
-        ));
-        self.register(watcher, engine.watched_folder(), true);
+        ))
     }
 
-    fn register(&self, watcher: Arc<FolderWatcher>, target: Option<String>, cold: bool) {
-        let mut ready = WatchState {
-            watcher: Some(watcher),
-            ..Default::default()
-        };
-        let requested = target.is_some();
-        Self::watch_target(&mut ready, target);
-        ready.retry_on_install = cold && requested && ready.watched.is_none();
-        let mut state = self.inner.lock();
-        if !state.closed {
-            *state = ready;
-        }
-    }
-
-    pub(super) fn installed(coordinator: &AppCoordinator, engine: &Arc<SyncEngine>) {
-        let watch = coordinator.bridge.lock().sync_init.folder_watch.clone();
-        let _ = watch.retry_after_install(engine);
-    }
-
-    fn retry_after_install(&self, engine: &Arc<SyncEngine>) -> Option<std::thread::JoinHandle<()>> {
-        let mut state = self.inner.lock();
-        if state.closed || !std::mem::take(&mut state.retry_on_install) || state.watched.is_some() {
-            return None;
-        }
-        let watcher = state.watcher.clone()?;
-        let watch = self.clone();
-        let engine = engine.clone();
-        let carried = crate::counted::carried();
-        let spawned = std::thread::Builder::new()
-            .name("ardia-sync-watch".into())
-            .spawn(move || {
-                let _counting = carried.enter();
-                if watch.inner.lock().closed {
-                    return;
-                }
-                let target = engine.watched_folder();
-                watch.register(watcher, target.clone(), false);
-                if engine.watched_folder() != target {
-                    Self::sync_inner(&watch.inner, &engine);
-                }
-            });
-        match spawned {
-            Ok(retry) => {
-                state.watcher = None;
-                Some(retry)
+    fn register(&self, engine: &SyncEngine, mut build: impl FnMut() -> Arc<FolderWatcher>) {
+        for attempt in 0..2 {
+            if self.inner.lock().closed {
+                return;
             }
-            Err(problem) => {
-                log::warn!("[sync] couldn't retry the folder watch in the background: {problem}");
-                None
+            let mut ready = WatchState {
+                watcher: Some(build()),
+                ..Default::default()
+            };
+            let target = engine.watched_folder();
+            if self.inner.lock().closed {
+                return;
             }
+            let requested = target.is_some();
+            Self::watch_target(&mut ready, target);
+            if attempt == 0 && requested && ready.watched.is_none() {
+                continue;
+            }
+            let mut state = self.inner.lock();
+            if !state.closed {
+                *state = ready;
+            }
+            return;
         }
     }
 
@@ -211,9 +183,13 @@ mod tests {
         engine_a.run_cycle_now(false, false);
 
         let watch = SyncFolderWatch::default();
-        watch.start(&engine_b);
+        let mut builds = 0;
+        watch.register(&engine_b, || {
+            builds += 1;
+            SyncFolderWatch::watcher(&engine_b)
+        });
+        assert_eq!(builds, 1);
         assert_eq!(watch.watched().as_deref(), Some(folder_str.as_str()));
-        assert!(watch.retry_after_install(&engine_b).is_none());
         engine_b.start_loop();
 
         let target_device = engine_b
@@ -265,7 +241,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn install_retries_a_failed_initial_stream_once_without_a_status_change() {
+    fn cold_registration_rebuilds_a_failed_watcher_once_without_a_status_change() {
         let data = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -276,24 +252,19 @@ mod tests {
         .unwrap();
         let (_store, engine) = test_engine(data.path(), "Retry");
         let watch = SyncFolderWatch::default();
-        let watcher = Arc::new(FolderWatcher::with_changed_paths(
-            Duration::from_millis(25),
-            Box::new(|_| {}),
-        ));
-        watcher.refuse_streams(true);
-        watch.register(watcher.clone(), engine.watched_folder(), true);
-        assert!(watch.watched().is_none());
-        watcher.refuse_streams(false);
-        let retry = watch
-            .retry_after_install(&engine)
-            .expect("failed cold watch");
-        assert!(watch.retry_after_install(&engine).is_none());
-        retry.join().unwrap();
+        let mut attempts = Vec::new();
+        watch.register(&engine, || {
+            let watcher = SyncFolderWatch::watcher(&engine);
+            watcher.refuse_streams(attempts.is_empty());
+            attempts.push(watcher.clone());
+            watcher
+        });
+        assert_eq!(attempts.len(), 2);
+        assert!(!attempts[0].watching());
+        assert!(attempts[1].watching());
         assert_eq!(watch.watched().as_deref(), folder.path().to_str());
-        assert!(watcher.watching());
-        assert!(watch.retry_after_install(&engine).is_none());
         SyncFolderWatch::stop(watch.stop_handle());
-        assert!(!watcher.watching());
+        assert!(!attempts[1].watching());
     }
 
     #[cfg(unix)]
@@ -302,10 +273,15 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let (_store, engine) = test_engine(data.path(), "Disabled");
         let watch = SyncFolderWatch::default();
-        watch.start(&engine);
+        let mut builds = 0;
+        watch.register(&engine, || {
+            builds += 1;
+            SyncFolderWatch::watcher(&engine)
+        });
+        assert_eq!(builds, 1);
         assert!(watch.watched().is_none());
-        assert!(watch.retry_after_install(&engine).is_none());
         SyncFolderWatch::stop(watch.stop_handle());
+        watch.register(&engine, || panic!("shutdown must prevent registration"));
     }
 
     #[cfg(target_os = "macos")]

@@ -1359,6 +1359,31 @@ fn pump_skips_reconcile_and_profile_info_on_scroll_and_progress_events() {
         Some(EngineError::UnknownProfile(engine_profile)),
     );
 
+    let extension_action = |kind: &str| {
+        mock.emit(EngineEvent::Service(ardia_engine::ServiceEvent {
+            topic: "extensions.action".into(),
+            profile: None,
+            off_the_record: false,
+            payload: serde_json::json!({ "kind": kind }),
+        }));
+    };
+    let settled_page = || {
+        mock.emit(EngineEvent::LoadingChanged {
+            tab: engine_tab,
+            loading: false,
+        });
+        mock.emit(EngineEvent::NavigationStateChanged {
+            tab: engine_tab,
+            can_go_back: true,
+            can_go_forward: false,
+        });
+        mock.emit(EngineEvent::TitleChanged {
+            tab: engine_tab,
+            title: "Settled".into(),
+        });
+    };
+    settled_page();
+    app.pump();
     let reconciles_before = app.reconcile_runs.load(Ordering::Relaxed);
     let view = ViewToken::from_raw(1).expect("view token");
     for i in 0..100 {
@@ -1389,13 +1414,15 @@ fn pump_skips_reconcile_and_profile_info_on_scroll_and_progress_events() {
                 main_frame: true,
             },
         });
+        settled_page();
+        extension_action("action");
         let report = app.pump();
-        assert_eq!(report.events, 5);
+        assert_eq!(report.events, 9);
     }
     assert_eq!(
         app.reconcile_runs.load(Ordering::Relaxed),
         reconciles_before,
-        "pure scroll, overscroll, status, progress, and page messages must not trigger reconcile"
+        "scroll, status, progress, page messages, load, navigation, title, and extension action ticks must not trigger reconcile"
     );
     assert_eq!(
         app.engine_profile(&profile),
@@ -1404,15 +1431,65 @@ fn pump_skips_reconcile_and_profile_info_on_scroll_and_progress_events() {
     );
 
     mock.fail_profile_info(engine_profile, None);
+    extension_action("registry");
+    app.pump();
+    let after_registry = app.reconcile_runs();
+    assert!(
+        after_registry > reconciles_before,
+        "registry refresh must reconcile"
+    );
     mock.emit(EngineEvent::UrlChanged {
         tab: engine_tab,
         url: "https://structural.example/".into(),
     });
     app.pump();
     assert!(
-        app.reconcile_runs.load(Ordering::Relaxed) > reconciles_before,
+        app.reconcile_runs() > after_registry,
         "structural engine events must still trigger reconcile"
     );
+}
+
+#[test]
+fn a_tab_switch_reconciles_once_however_it_is_asked() {
+    let _scope = crate::control_scope::ControlScope::isolated();
+    let world = crate::tab_lifecycle::tests::World::new(1);
+    let app = &world.app;
+    let first = world.hidden[0].clone();
+    let second = world.front.clone();
+    let before = app.reconcile_runs();
+    app.dispatch(Action::ActivateTab { tab: first.clone() });
+    world.pump();
+    assert_eq!(app.active_tab(), Some(first.clone()));
+    assert_eq!(app.reconcile_runs(), before + 1, "UI switch and its echo");
+
+    world.engine.emit(EngineEvent::ActivationRequested {
+        tab: world.engine_tab(&first),
+        reason: "focus".into(),
+        from_other_app: false,
+    });
+    app.post(move |app| {
+        app.dispatch_action(Action::ActivateTab { tab: second })
+            .unwrap();
+    });
+    world.pump();
+    assert_eq!(app.active_tab(), Some(world.front.clone()));
+    assert_eq!(
+        app.reconcile_runs(),
+        before + 2,
+        "queued switch after events"
+    );
+
+    app.post(|_| {});
+    world.pump();
+    assert_eq!(app.reconcile_runs(), before + 3, "a job that ran no pass");
+
+    app.post(|app| {
+        app.reconcile();
+        app.mark_dirty();
+    });
+    world.pump();
+    assert_eq!(app.reconcile_runs(), before + 5, "work after a pass began");
+    assert!(!app.has_pending_work());
 }
 
 #[test]

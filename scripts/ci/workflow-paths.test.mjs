@@ -37,6 +37,22 @@ test("GPUI release smoke records failed extraction and returns its failure statu
   assert.deepEqual(readdirSync(dir), ["gpui-ux.log"]);
 });
 
+test("pattern artifact downloads merge into one directory whatever number of artifacts match", () => {
+  const unmerged = [];
+  for (const name of readdirSync(join(REPO, ".github/workflows")).filter((file) => /\.ya?ml$/.test(file))) {
+    const jobs = YAML.parse(workflow(name))?.jobs ?? {};
+    for (const [job, spec] of Object.entries(jobs)) {
+      for (const step of spec.steps ?? []) {
+        const downloads = String(step.uses ?? "").startsWith("actions/download-artifact@");
+        if (downloads && step.with?.pattern !== undefined && step.with?.["merge-multiple"] !== true) {
+          unmerged.push(`${name} ${job} ${step.with.pattern}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(unmerged, []);
+});
+
 function listAfter(lines, start) {
   const indent = lines[start + 1].match(/^ */)[0];
   const items = [];
@@ -253,7 +269,15 @@ test("desktop packaging plans even for foreign OS sources so skipped builds can 
       assert.ok(matched(triggers, path), path);
     }
     assert.match(text, /sparse-checkout: \|\n +version.env\n +scripts\/ci\/gpui-plan.py/);
-    assert.ok(text.includes('"--package", "' + name.split(".")[0] + '", "--base", process.env.BASE'));
+    if (name === "linux.yml") {
+      const depth = YAML.parse(text).jobs.identity.steps.find((step) => step.id === "depth").with.script;
+      assert.ok(depth.includes('["rev-parse", "--verify", "HEAD^2"]'));
+      assert.ok(depth.includes("head !== context.payload.pull_request.head.sha"));
+      assert.ok(depth.includes('"--package", "linux", "--base", "HEAD^1"'));
+      assert.doesNotMatch(depth, /process\.env\.BASE/);
+    } else {
+      assert.ok(text.includes('"--package", "windows", "--base", process.env.BASE'));
+    }
   }
 });
 
@@ -269,12 +293,12 @@ test("desktop workflows explicitly filter blobs for every sparse checkout", () =
   }
 });
 
-test("GPUI builds, test shards and planner tests check out the same sources", () => {
+test("GPUI planner, lint, macOS and Linux jobs share their checkout", () => {
   const { jobs } = YAML.parse(workflow("gpui.yml"));
   const sources = (id) => jobs[id].steps.find((step) => step.uses?.startsWith("actions/checkout@")).with["sparse-checkout"];
   const paths = sources("macos");
   assert.ok(paths);
-  for (const id of ["planner-tests", "linux", "linux-test", "bundle", "windows-lint", "windows-build", "windows"]) {
+  for (const id of ["planner-tests", "linux", "linux-test", "bundle", "windows-lint"]) {
     assert.equal(sources(id), paths, id);
   }
 });
@@ -569,12 +593,38 @@ test("Linux GPUI consumers wait only for their own architecture's build", () => 
   }
 });
 
-test("Windows sparse checkouts keep build inputs separate from packaging and smoke inputs", (t) => {
-  const { jobs } = YAML.parse(workflow("windows.yml"));
-  const dir = mkdtempSync(join(tmpdir(), "windows-checkout-"));
+test("Linux verification joins both displays and reports failures in X11 then Wayland order", (t) => {
+  const { steps } = YAML.parse(workflow("linux.yml")).jobs["gpui-verify"];
+  const smoke = steps.find((step) => step.id === "smoke").run;
+  const dir = mkdtempSync(join(tmpdir(), "linux-smoke-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const checkout = (id) => jobs[id].steps.find((step) => step.uses?.startsWith("actions/checkout@")).with;
-  const selected = (id, paths) => {
+  const summary = join(dir, "summary");
+  const mock = `
+    mkfifo "$RUNNER_TEMP/ready"
+    exec 3<>"$RUNNER_TEMP/ready"
+    timeout() {
+      echo "$HOME $XDG_RUNTIME_DIR"
+      if [[ "$*" == *--wayland* ]]; then
+        echo ready >&3
+        return 42
+      fi
+      read -r -t 5 <&3 || return 99
+      return 41
+    }
+  `;
+  const result = spawnSync("bash", ["-c", mock + smoke], {
+    encoding: "utf8", timeout: 10000,
+    env: { ...process.env, RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: summary, VERSION: "test", CPU: "x64", HAS_LOADER: "true", HAS_WAYLAND: "true", ENGINE_EXACT: "true", DRM_CHECK: "false" },
+  });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  assert.match(result.stdout, /::group::x11\n.*x11-home .*x11-runtime\n::endgroup::[\s\S]+::group::wayland\n.*wayland-home .*wayland-runtime\n::endgroup::/);
+  assert.match(readFileSync(summary, "utf8"), /\| x11 \| \d+ \| 41 \|\n\| wayland \| \d+ \| 42 \|/);
+});
+
+function sparseSelection(t, checkout) {
+  const dir = mkdtempSync(join(tmpdir(), "sparse-checkout-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return (id, paths) => {
     const rules = join(dir, id);
     assert.equal(checkout(id)["sparse-checkout-cone-mode"], false);
     writeFileSync(rules, checkout(id)["sparse-checkout"]);
@@ -584,6 +634,62 @@ test("Windows sparse checkouts keep build inputs separate from packaging and smo
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim().split("\n");
   };
+}
+
+test("GPUI Windows checks out compile inputs on the builder and selectors and runtime fixtures on shards", (t) => {
+  const { jobs } = YAML.parse(workflow("gpui.yml"));
+  const checkout = (id) => jobs[id].steps.find((step) => step.uses?.startsWith("actions/checkout@")).with;
+  const selected = sparseSelection(t, checkout);
+  const files = tracked();
+  const { inputs, members } = embeddedInputs();
+  const sources = files.filter((path) => members.some((dir) => path === `${dir}/Cargo.toml` ||
+    (path.endsWith(".rs") && (path.startsWith(`${dir}/src/`) || path.startsWith(`${dir}/tests/`)))));
+  const shared = ["scripts/ci/gpui-plan.py", "scripts/ci/gpui-tests.py", "third_party/gpui/gpui_windows/src/shaders.hlsl"];
+  const build = [
+    "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/ci/gpui-cache-times.py", "scripts/ci/rustup.sh",
+    "scripts/ci/tune-runner.sh", ".github/actions/rust-env/toolchain.sh", ".github/actions/rust-cache-save/action.yml",
+    ".github/actions/tune-runner/action.yml", "crates/ardia-app/resources/app-icons/daylight.png", "packages/core-rs/Cargo.toml",
+    "crates/ardia-app/swift/translate/ArdiaTranslate.swift", "crates/ardia-app-host/resources/app-host.manifest.xml",
+  ];
+  const runtime = [
+    "packages/import/fixtures/csv/chrome-passwords.csv", "packages/sync/tests/fixtures/windows-interop/mac.json",
+    "packages/sync/tests/fixtures/sync-vectors/expected.json", "packages/ardiacore/ios/page_script.js",
+    "extras/plugins/kitchen-sink/plugin.json", "extras/plugins/zen-tiling-shell/src/main.ts", "scripts/security/hostile-inputs.mjs",
+    "crates/ardia-app/tests/fixtures_calendar.json", "crates/ardia-app/assets/capture/target.js",
+    "crates/ardia-webkit/assets/webkit/page_media.js", "third_party/gpui/gpui/examples/image/exif-orientation-rotate-180.jpg",
+  ];
+  const unrelated = ["assets/brand/icon.png", "apps/browser/src/probe.ts", "scripts/agent/run", ".github/workflows/gpui.yml"];
+  const trackedPaths = new Set(files);
+  const embeds = inputs.flatMap((input) => input.reads).filter((path) => trackedPaths.has(path));
+  const required = [...new Set([...shared, ...sources, ...build, ...embeds])];
+  assert.deepEqual(selected("windows-build", [...required, ...unrelated]), required);
+  const selectors = sources.filter((path) => !path.startsWith("packages/") && !/^third_party\/gpui\/gpui_(apple|macos|linux|wgpu)\//.test(path));
+  const tests = [...shared, ...selectors, ...runtime];
+  assert.deepEqual(selected("windows", [...tests, ...build, ...unrelated]), tests);
+});
+
+test("Linux install checkout includes the engine key inputs, packaging files and install suites", (t) => {
+  const { steps } = YAML.parse(workflow("linux.yml")).jobs["gpui-install"];
+  const checkout = steps.find((step) => step.uses?.startsWith("actions/checkout@")).with;
+  assert.equal(checkout.filter, "blob:none");
+  const selected = sparseSelection(t, () => checkout);
+  const inputs = [
+    ".github/actions/tune-runner/action.yml", ".github/actions/ubo/action.yml", "scripts/ci/free-disk.sh", "scripts/ci/tune-runner.sh",
+    "crates/ardia-app/resources/ubo.sh", "engine/engine-key.sh", "engine/patches/series.py", "packages/ardiacore/ios/page_script.js",
+    "packages/core-rs/BUILD.gn", "apps/browser/assets/offline-game/index.html", "apps/browser/assets/offline-game-pipeline/build_assets.py",
+    "packages/ardiacore/scripts/fetch-engine.sh", "packages/ardiacore/prebuilt-engines-linux.tsv",
+    "engine/chromium/src/chrome/app/theme/chromium/product_logo_256.png", "apps/site/src/content/release-notes/0.1.0.md",
+    "scripts/linux/apt-install.sh", "scripts/linux/build-gpui.sh", "scripts/linux/package.py", "scripts/linux/linux_formats.py",
+    "scripts/linux/flathub/zypak-bus-wait.patch", "scripts/linux/rpm/test-repo-build.sh", "scripts/linux/install-test-deps.sh",
+    "scripts/linux/deb-install-test.sh", "scripts/linux/rpm-install-test.sh", "scripts/linux/flatpak-install-test.sh",
+  ];
+  assert.deepEqual(selected("gpui-install", [...inputs, "crates/ardia-app/src/main.rs", "third_party/gpui/Cargo.toml"]), inputs);
+});
+
+test("Windows sparse checkouts keep build inputs separate from packaging and smoke inputs", (t) => {
+  const { jobs } = YAML.parse(workflow("windows.yml"));
+  const checkout = (id) => jobs[id].steps.find((step) => step.uses?.startsWith("actions/checkout@")).with;
+  const selected = sparseSelection(t, checkout);
   assert.deepEqual(checkout("gpui-arm64-build"), checkout("gpui-x64-build"));
   for (const id of ["gpui-arm64", "gpui-x64-smoke"]) assert.deepEqual(checkout(id), checkout("gpui-x64"));
   const build = [

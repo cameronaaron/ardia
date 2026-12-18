@@ -574,8 +574,106 @@ test("the wall-clock pattern catches sleeps, elapsed reads and Instant::now", ()
   assert.doesNotMatch("let a = motion_clock::now(); motion_clock::since(a);", wallClock);
 });
 
-test("the tour, onboarding and top-strip motion tests step the motion clock instead of the wall clock", () => {
-  const paths = [`${ui}/onboarding/tour.rs`, `${ui}/tests/tool_tour.rs`, `${ui}/tests/onboarding_swipe.rs`, `${ui}/tests/pinned_folder_minus.rs`, `${ui}/tests/split_pane_replace.rs`, `${ui}/tests/strip_modes.rs`];
+const engine = "crates/ardia-engine/src";
+const telemetry = "crates/ardia-telemetry/src";
+const SUBSECOND_POLL_MS = 1000;
+const timerDuration = String.raw`(?:std::time::)?Duration::from_(millis|secs|micros)\(\s*([\d_]+)\s*\)`;
+const durationConst = new RegExp(String.raw`\bconst\s+(\w+)\s*:\s*(?:std::time::)?Duration\s*=\s*${timerDuration}`, "g");
+const executorTimer = new RegExp(String.raw`(?:\.timer|\bTimer::after|\btokio::time::(?:sleep|interval))\(\s*(?:${timerDuration}|(?:\w+::)*([A-Z][A-Z0-9_]+))\s*\)`, "g");
+const durationMs = (unit, count) => ({ micros: 0.001, millis: 1, secs: 1000 })[unit] * Number(count.replace(/_/g, ""));
+
+function durationConsts(code) {
+  return new Map([...code.matchAll(durationConst)].map((m) => [m[1], durationMs(m[2], m[3])]));
+}
+
+function sharedDurationConsts(codes) {
+  const shared = new Map();
+  for (const code of codes) {
+    for (const [name, ms] of durationConsts(code)) shared.set(name, shared.has(name) && shared.get(name) !== ms ? null : ms);
+  }
+  return shared;
+}
+
+function braceBlockEnd(code, open) {
+  for (let at = open, depth = 0; at < code.length; at++) {
+    if (code[at] === "{") depth++;
+    else if (code[at] === "}" && --depth === 0) return at;
+  }
+  return code.length;
+}
+
+function subsecondPollingLoops(code, shared = new Map()) {
+  const local = durationConsts(code);
+  const seen = new Set();
+  const found = [];
+  for (const loop of code.matchAll(/\b(?:loop\s*\{|while\b[^{;]*\{)/g)) {
+    const open = loop.index + loop[0].length - 1;
+    const body = code.slice(open, braceBlockEnd(code, open));
+    for (const timer of body.matchAll(executorTimer)) {
+      const at = open + timer.index;
+      if (seen.has(at)) continue;
+      seen.add(at);
+      const ms = timer[3] ? (local.get(timer[3]) ?? shared.get(timer[3])) : durationMs(timer[1], timer[2]);
+      if (ms == null || ms >= SUBSECOND_POLL_MS) continue;
+      const before = code.slice(0, at);
+      const owner = matches(before, /\bfn\s+(\w+)\s*(?=[(<])/g).at(-1) ?? "<module>";
+      found.push({ owner, line: before.split("\n").length });
+    }
+  }
+  return found;
+}
+
+test("idle app, UI, engine and sync code never polls an executor timer faster than once a second", () => {
+  const approved = {
+    "crates/ardia-app/src/shell/pump.rs#keep_pumping": 1,
+    "crates/ardia-ui/src/plugins/inspector/view.rs#new": 1,
+    "crates/ardia-ui/src/primitives/text_input.rs#drag_select_to": 1,
+    "crates/ardia-ui/src/sidebar/drag.rs#auto_scroll": 1,
+    "crates/ardia-ui/src/sidebar/drag.rs#retarget_after_relift": 1,
+    "crates/ardia-ui/src/window/browser_window.rs#cover_then_toggle": 1,
+    "crates/ardia-ui/src/window/browser_window.rs#wait_for_page_focus": 1,
+  };
+  const paths = [app, ui, engine, sync, webkit, telemetry].flatMap(rust);
+  const codes = new Map(paths.map((path) => [path, production(read(path))]));
+  const shared = sharedDurationConsts(codes.values());
+  const found = new Map();
+  for (const [path, code] of codes) {
+    for (const { owner, line } of subsecondPollingLoops(code, shared)) {
+      const key = `${path}#${owner}`;
+      found.set(key, [...(found.get(key) ?? []), line]);
+    }
+  }
+  const extra = [...found].filter(([key, lines]) => (approved[key] ?? 0) !== lines.length);
+  assert.deepEqual(extra.map(([key, lines]) => `${key} at line(s) ${lines.join(", ")}`), [],
+    "wake on the event itself (a channel, a notify, a platform callback), or poll no faster than once a second with the slowest pace the feature allows");
+  assert.deepEqual(Object.keys(approved).filter((key) => !found.has(key)), [], "remove unused polling exemptions");
+});
+
+test("the polling rule rejects short executor timers in loops and allows slow or one-shot ones", () => {
+  const polling = "const POLL: Duration = Duration::from_millis(250);\nfn watch(cx: &mut App) {\n    loop {\n        cx.background_executor().timer(POLL).await;\n    }\n}\n";
+  assert.deepEqual(subsecondPollingLoops(polling), [{ owner: "watch", line: 4 }]);
+  const literal = "fn watch() {\n    while alive() {\n        executor.timer(Duration::from_millis(16)).await;\n    }\n}\n";
+  assert.deepEqual(subsecondPollingLoops(literal), [{ owner: "watch", line: 3 }]);
+  const shared = "fn watch() {\n    loop {\n        smol::Timer::after(super::TICK).await;\n    }\n}\n";
+  assert.deepEqual(subsecondPollingLoops(shared, new Map([["TICK", 100]])), [{ owner: "watch", line: 3 }]);
+  assert.deepEqual(subsecondPollingLoops(polling.replace("from_millis(250)", "from_secs(5)")), []);
+  assert.deepEqual(subsecondPollingLoops("fn once() {\n    executor.timer(Duration::from_millis(16)).await;\n}\n"), []);
+});
+
+test("the tour, onboarding, toolbar and tab motion tests step the motion clock instead of the wall clock", () => {
+  const paths = [
+    "onboarding/tour.rs",
+    "tests/tool_tour.rs",
+    "tests/onboarding_swipe.rs",
+    "tests/pinned_folder_minus.rs",
+    "tests/split_pane_replace.rs",
+    "tests/strip_modes.rs",
+    "tests/toolbar_motion.rs",
+    "tests/toolbar_peek.rs",
+    "tests/sidebar_scroll_clip.rs",
+    "tests/stationary_dock.rs",
+    "tests/stationary_strip.rs",
+  ].map((path) => `${ui}/${path}`);
   const offenders = paths.filter((path) => wallClock.test(withoutComments(read(path))));
   assert.deepEqual(offenders, [], "use motion_clock::step_by_hand and motion_clock::advance so a loaded machine cannot move the card between a click's aim and its press");
 });
@@ -658,6 +756,31 @@ function rustFns(code) {
     return { name, body, test: attributes.some((attribute) => /^#\[(?:gpui::)?test\b/.test(attribute)) };
   });
 }
+
+test("tab switch echoes and side effects cannot force a second reconcile", () => {
+  const body = (path, name) => {
+    const fn = rustFns(maskLiterals(production(read(`${app}/${path}.rs`)))).find((item) => item.name === name);
+    assert.ok(fn, name);
+    return fn.body;
+  };
+  const pump = body("coordinator/pump", "pump");
+  assert.match(pump, /if\s+self\.take_dirty\(\)\s*&&\s*self\.is_started\(\)\s*\{\s*self\.reconcile_showing_windows_first\(\)/);
+  assert.match(body("coordinator/pump", "event_needs_reconcile"), /EngineEvent::TabActivated\s*\{[^}]*\}\s*=>\s*false/);
+  const beforeWaiting = body("reconcile", "show_window_tabs").split("WindowTabs::Waiting")[0];
+  assert.match(beforeWaiting, /\.drop_stale_switch\(&window\.id,\s*window\.active_tab\(\)\)/, "retire stale tickets even when the next page is not live");
+  assert.match(body("reconcile", "drop_stale_switch"), /spend_tab_switch\(&mut bridge,\s*window_id,\s*None,\s*active\)/, "keep the current visit's ticket");
+  const activation = body("reconcile", "activate_engine_tab");
+  assert.match(activation, /Err\([^)]+\)\s*=>\s*\{[\s\S]*?\.mark_dirty\(\)/, "retry a refused activation on both switch paths");
+  for (const [path, name] of [
+    ["app_icon_theme", "sync_app_icon_on_update"],
+    ["app_icon_theme", "sync_app_icon_on_stale"],
+    ["cli_active_tab", "report_cli_active_tab"],
+    ["reconcile", "schedule_deferred_activate"],
+    ["coordinator/pump", "post_deferred_activate"],
+  ]) {
+    assert.doesNotMatch(body(path, name), /\.(?:post|post_under|later_under|reconcile)\s*\(/, name);
+  }
+});
 
 function clocklessStripTests(code) {
   const fns = rustFns(code);
@@ -2757,4 +2880,49 @@ test("the plugin update caller rule sees direct calls and ignores the definition
     "c.rs": "async fn extra() { manager.update_plugins_for_browser(v); }\npub(crate) async fn update_plugins_for_browser() {}\n",
   };
   assert.deepEqual(callersOf(Object.keys(sources), "update_plugins_for_browser", (path) => sources[path]), ["a.rs#start", "b.rs#elsewhere", "c.rs#extra"]);
+});
+
+const appActivations = /"NSWorkspaceDidActivateApplicationNotification"/g;
+const launchServicesQueries = /\b(?:activationPolicy|processIdentifier|bundleIdentifier|bundleURL|executableURL|localizedName|isTerminated|ownsMenuBar|LSCopy\w*|URLs?ForApplications?ToOpenURL)\b|\.(?:pid|regular|latest_other\w*)\(\)/;
+
+function launchServicesOnActivation(path, source) {
+  const uncommented = withoutComments(source);
+  const code = maskLiterals(uncommented);
+  const fns = fnBodies(code);
+  const byName = Map.groupBy(fns, (fn) => fn.name);
+  const found = [];
+  for (const match of uncommented.matchAll(appActivations)) {
+    const start = innermostFn(fns, match.index);
+    if (!start) continue;
+    const seen = new Set([start]);
+    const queue = [start];
+    while (queue.length) {
+      const fn = queue.shift();
+      if (launchServicesQueries.test(fn.body)) found.push(`${path}: ${start.name} reaches ${fn.name}`);
+      for (const [name] of fn.body.matchAll(/\b\w+\b/g)) {
+        for (const callee of byName.get(name) ?? []) {
+          if (!seen.has(callee)) {
+            seen.add(callee);
+            queue.push(callee);
+          }
+        }
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+test("app activation observers never read the activated app from LaunchServices on the main thread", () => {
+  const found = [app, webkit, ui].flatMap((dir) => rust(dir).map((path) => launchServicesOnActivation(path, production(read(path))))).flat();
+  assert.deepEqual(found, [], "keep the activated app in little_handoff::recent::RecentApps and read it only when a link or hand-back needs it");
+});
+
+test("the activation LaunchServices rule follows observers into helpers and ignores unrelated code", () => {
+  const observer = (handler) => `fn observe() {\n    let block = RcBlock::new(|note| ${handler});\n    observe_forever(Center::Workspace, "NSWorkspaceDidActivateApplicationNotification", Queue::Main, &block);\n}\n`;
+  const policy = "fn is_other(app: &AnyObject) -> bool {\n    let policy: isize = unsafe { msg_send![app, activationPolicy] };\n    policy == 0\n}\n";
+  assert.deepEqual(launchServicesOnActivation("a.rs", observer("note_active(note)") + "fn note_active(app: &AnyObject) {\n    if is_other(app) {}\n}\n" + policy), ["a.rs: observe reaches is_other"]);
+  assert.deepEqual(launchServicesOnActivation("b.rs", observer("h.recent.latest_other_regular()")), ["b.rs: observe reaches observe"]);
+  assert.deepEqual(launchServicesOnActivation("e.rs", observer("if app.pid() > 0 { h.recent.activated(app) }")), ["e.rs: observe reaches observe"]);
+  assert.deepEqual(launchServicesOnActivation("c.rs", observer("h.recent.activated(app, now)") + "fn app_for_link() {\n    is_other(app);\n}\n" + policy), []);
+  assert.deepEqual(launchServicesOnActivation("d.rs", observer("note_active(note)") + "fn note_active(app: Retained<AnyObject>) {\n    with(|h| h.recent.activated(app));\n}\n// activationPolicy processIdentifier\n"), []);
 });

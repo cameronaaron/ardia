@@ -335,7 +335,7 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
       this._activeElement = element;
     }
     get pointerLockElement() {
-      return null;
+      return this._pointerLockElement ?? null;
     }
     get fullscreenElement() {
       return null;
@@ -435,11 +435,50 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     }
   }
 
+  const attrObservers = new Map();
+  const notifyAttribute = (target, name) => {
+    const watchers = attrObservers.get(target);
+    if (!watchers) return;
+    for (const watcher of [...watchers]) {
+      if (watcher.filter && !watcher.filter.includes(name)) continue;
+      if (watcher.pending) continue;
+      watcher.pending = true;
+      queueMicrotask(() => {
+        watcher.pending = false;
+        if (watcher.active) watcher.cb([{ type: "attributes", target, attributeName: name }], watcher.observer);
+      });
+    }
+  };
   class MutationObserver {
+    #cb;
+    #entries = [];
+    constructor(cb) {
+      this.#cb = cb;
+    }
     observe(target, options) {
       observed.push({ target, options });
+      if (options?.attributes && typeof this.#cb === "function") {
+        const entry = {
+          target,
+          cb: this.#cb,
+          observer: this,
+          filter: options.attributeFilter,
+          active: true,
+          pending: false,
+        };
+        this.#entries.push(entry);
+        let set = attrObservers.get(target);
+        if (!set) attrObservers.set(target, (set = new Set()));
+        set.add(entry);
+      }
     }
-    disconnect() {}
+    disconnect() {
+      for (const entry of this.#entries) {
+        entry.active = false;
+        attrObservers.get(entry.target)?.delete(entry);
+      }
+      this.#entries.length = 0;
+    }
   }
 
   const document = new Document();
@@ -458,6 +497,7 @@ function loadPageScript({ scriptPath = process.env.PAGE_SCRIPT_PATH || defaultSc
     },
     document,
     navigator,
+    __notifyAttr: notifyAttribute,
     EventTarget,
     Event,
     MouseEvent,
@@ -1830,8 +1870,15 @@ const EYE_PAGE = `
   class HTMLInputElement extends HTMLElement {
     constructor() {
       super({ localName: "input" });
-      this.type = "text";
+      this._type = "text";
       this.value = "";
+    }
+    get type() {
+      return this._type;
+    }
+    set type(value) {
+      this._type = value;
+      __notifyAttr(this, "type");
     }
     getBoundingClientRect() {
       return { width: 240, height: 32, left: 0, right: 240, top: 0, bottom: 32 };
@@ -1853,9 +1900,12 @@ const EYE_PAGE = `
   eye;
 `;
 
+const fieldEvent = (env, target, type) =>
+  env.dispatchAlong([env.sandbox, env.document, target], new env.sandbox.Event(type, { target }));
+
 const typeIntoFocused = (env, input, value) => {
   input.value = value;
-  env.document.dispatchEvent(new env.sandbox.Event("input", { target: input }));
+  fieldEvent(env, input, "input");
 };
 
 test("a focused text field that turns into a password field still gets the reveal eye once typed into", () => {
@@ -1863,11 +1913,70 @@ test("a focused text field that turns into a password field still gets the revea
   const eye = vm.runInContext(EYE_PAGE, env.context);
   const input = vm.runInContext("new HTMLInputElement()", env.context);
   env.document.activeElement = input;
-  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: input }));
+  fieldEvent(env, input, "focusin");
   input.type = "password";
   typeIntoFocused(env, input, "hunter2");
   assert.ok(eye.host, "the eye was created");
   assert.equal(eye.host.style.display, "block");
+});
+
+test("a page stopping focusin during window capture still gets the reveal eye once typed into", () => {
+  const env = loadPageScript();
+  const eye = vm.runInContext(EYE_PAGE, env.context);
+  vm.runInContext('addEventListener("focusin", (e) => e.stopImmediatePropagation(), true);', env.context);
+  const input = vm.runInContext("new HTMLInputElement()", env.context);
+  input.type = "password";
+  env.document.activeElement = input;
+  fieldEvent(env, input, "focusin");
+  typeIntoFocused(env, input, "hunter2");
+  assert.ok(eye.host, "the eye was created despite window focusin suppression");
+  assert.equal(eye.host.style.display, "block");
+});
+
+test("synthetic clicks use one window listener and leave the password input listener idle", () => {
+  const env = loadPageScript();
+  vm.runInContext(EYE_PAGE, env.context);
+  const input = vm.runInContext("new HTMLInputElement()", env.context);
+  input.type = "checkbox";
+  const inputCount = () => [env.sandbox, env.document].flatMap(env.listenerTypes).filter((type) => type === "input").length;
+  assert.equal(env.listenerTypes(env.sandbox).filter((type) => type === "click").length, 1);
+  assert.equal(inputCount(), 0);
+  let clicks = 0;
+  input.addEventListener("click", () => clicks++);
+  input.click();
+  assert.equal(clicks, 1);
+  assert.equal(inputCount(), 0);
+  env.document.activeElement = input;
+  fieldEvent(env, input, "focusin");
+  assert.equal(inputCount(), 1);
+  env.document.activeElement = null;
+  fieldEvent(env, input, "input");
+  assert.equal(inputCount(), 0, "an unfocused input clears the listener after a silent detach");
+});
+
+test("stopping document input or window focusout cannot break reveal or pin its input listener", () => {
+  const env = loadPageScript();
+  const eye = vm.runInContext(EYE_PAGE, env.context);
+  vm.runInContext(
+    `
+      document.addEventListener("input", (e) => e.stopImmediatePropagation(), true);
+      addEventListener("focusout", (e) => e.stopImmediatePropagation(), true);
+    `,
+    env.context,
+  );
+  const input = vm.runInContext("new HTMLInputElement()", env.context);
+  input.type = "password";
+  env.document.activeElement = input;
+  fieldEvent(env, input, "focusin");
+  typeIntoFocused(env, input, "hunter2");
+  assert.equal(eye.host.style.display, "block");
+  eye.button.handlers.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(input.type, "text");
+  env.document.activeElement = null;
+  fieldEvent(env, input, "focusout");
+  env.flushTimers();
+  assert.equal(input.type, "password");
+  assert.equal(env.listenerTypes(env.sandbox).includes("input"), false);
 });
 
 const PAGE_LISTENER_OVERRIDES = {
@@ -1892,7 +2001,7 @@ for (const [style, windowOverride] of Object.entries(PAGE_LISTENER_OVERRIDES))
     const input = vm.runInContext("new HTMLInputElement()", env.context);
     input.type = "password";
     env.document.activeElement = input;
-    env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: input }));
+    fieldEvent(env, input, "focusin");
     typeIntoFocused(env, input, "hunter2");
     eye.button.handlers.click({ preventDefault() {}, stopPropagation() {} });
     assert.equal(input.type, "text", "the eye revealed the password");
@@ -1905,7 +2014,7 @@ for (const [style, windowOverride] of Object.entries(PAGE_LISTENER_OVERRIDES))
     assert.equal(input.type, "password", "leaving the page hides it again");
     eye.button.handlers.click({ preventDefault() {}, stopPropagation() {} });
     env.document.activeElement = null;
-    env.document.dispatchEvent(new env.sandbox.Event("focusout", { target: input }));
+    fieldEvent(env, input, "focusout");
     env.flushTimers();
     assert.equal(input.type, "password", "focus leaving the field hides it again");
   });
@@ -1919,9 +2028,9 @@ test("an eye shown for a field the page swapped back to a password while focus m
   q.type = "password";
   const focus = (el) => {
     env.document.activeElement = el;
-    env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: el }));
+    fieldEvent(env, el, "focusin");
   };
-  const blur = (el) => env.document.dispatchEvent(new env.sandbox.Event("focusout", { target: el }));
+  const blur = (el) => fieldEvent(env, el, "focusout");
   focus(p);
   typeIntoFocused(env, p, "secret");
   blur(p);
@@ -1988,7 +2097,7 @@ test("a page's own capture listeners stopping submit or pagehide can't keep a re
   const input = vm.runInContext("new HTMLInputElement()", env.context);
   input.type = "password";
   env.document.activeElement = input;
-  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: input }));
+  fieldEvent(env, input, "focusin");
   typeIntoFocused(env, input, "hunter2");
   eye.button.handlers.click({ preventDefault() {}, stopPropagation() {} });
   assert.equal(input.type, "text", "the eye revealed the password");
@@ -2623,6 +2732,69 @@ test("a pane cached as small is measured again on the next wheel gesture after i
 
 const linuxScriptPath = new NativeURL("../../../packages/ardiacore/ios/page_script.js", import.meta.url);
 
+for (const scriptPath of [defaultScriptPath, linuxScriptPath]) {
+  const platform = scriptPath === defaultScriptPath ? "GPUI" : "Linux";
+  test(`${platform} ordinary same-origin frames do no background scanning or teardown IPC`, () => {
+    let maps = 0;
+    class CountedMap extends WeakMap {
+      constructor() {
+        super();
+        maps++;
+      }
+    }
+    const env = loadPageScript({ scriptPath, top: false, overrides: { WeakMap: CountedMap } });
+    const { Event, MouseEvent, HTMLElement } = env.sandbox;
+    const target = new HTMLElement({ localName: "button" });
+    env.receive("fieldProvider", "null");
+    assert.equal(env.listenerTypes(env.sandbox).filter((type) => type === "click").length, 1);
+    for (let i = 0; i < 100; i++) {
+      for (const type of ["focusin", "input", "focusout"]) {
+        env.dispatchAlong([env.sandbox, env.document, target], new Event(type, { target, isTrusted: false }));
+      }
+      env.sandbox.dispatchEvent(new MouseEvent("click", { target, isTrusted: false }));
+    }
+    env.sandbox.dispatchEvent(new Event("pagehide"));
+    assert.deepEqual(env.messages.map((m) => m.kind), ["hello"]);
+    assert.ok(maps <= 3, "only display capture and DRM need maps before a field provider is enabled");
+    assert.deepEqual(env.observed, []);
+    assert.deepEqual(env.pendingDelays(), []);
+    assert.equal(env.frames.length, 0);
+    assert.equal(env.layoutReads(), 0);
+  });
+
+  test(`${platform} a frame that took pointer lock still releases its hold on trusted teardown`, () => {
+    const env = loadPageScript({ scriptPath, top: false });
+    const { Event } = env.sandbox;
+    env.document._pointerLockElement = env.document.body;
+    env.document.dispatchEvent(new Event("pointerlockchange"));
+    env.sandbox.dispatchEvent(new Event("pagehide", { isTrusted: false }));
+    assert.deepEqual(env.messages.map((m) => m.kind), ["hello", "exclusive"]);
+    env.sandbox.dispatchEvent(new Event("pagehide"));
+    assert.deepEqual(env.messages.map((m) => m.kind), ["hello", "exclusive", "peekGone"]);
+  });
+
+  test(`${platform} provider focus reports are top-frame only and coalesce deferred reads`, () => {
+    for (const top of [true, false]) {
+      const env = loadPageScript({ scriptPath, top });
+      env.flushTimers();
+      vm.runInContext("WeakSet = WeakMap = Set = class { constructor() { throw new Error('replaced after installation'); } }", env.context);
+      env.receive("fieldProvider", JSON.stringify({ login: true, generation: 1 }));
+      for (let i = 0; i < 10; i++) {
+        env.sandbox.dispatchEvent(new env.sandbox.Event("focus"));
+        env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: env.document.body }));
+      }
+      assert.deepEqual(env.pendingDelays(), top ? [0] : []);
+      env.flushTimers();
+      env.receive("fieldFocusQuery", JSON.stringify({ query: "check" }));
+      assert.deepEqual(env.messages.filter((m) => m.kind === "fieldFocus").map((m) => m.data.query), top ? [undefined, "check"] : []);
+      env.receive("fieldProvider", "null");
+      env.sandbox.dispatchEvent(new env.sandbox.Event("blur"));
+      env.document.dispatchEvent(new env.sandbox.Event("focusout", { target: env.document.body }));
+      assert.deepEqual(env.pendingDelays(), []);
+    }
+  });
+}
+
 test("Linux ignores synthetic wheel input before a programmatic scroll", () => {
   const page = scrollingPage(linuxScriptPath);
   page.gesture(3, 40, page.env.document, false);
@@ -2728,4 +2900,89 @@ test("a click's live activation still asks for the screen", () => {
   const { mediaDevices, asks } = displayMediaPage({ active: true, everActive: true });
   mediaDevices.getDisplayMedia({ video: true });
   assert.equal(asks().length, 1);
+});
+
+test("the Linux password eye keeps the document input listener off on plain text fields and tracks type flips", async () => {
+  const env = loadPageScript({ scriptPath: linuxScriptPath, top: false });
+  const eye = vm.runInContext(EYE_PAGE, env.context);
+  const inputCount = () => env.listenerTypes(env.document).filter((t) => t === "input").length;
+  const tick = () => new Promise((resolve) => queueMicrotask(resolve));
+
+  const input = vm.runInContext("new HTMLInputElement()", env.context);
+  env.document.activeElement = input;
+  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: input }));
+  assert.equal(inputCount(), 0, "typing into a plain text field registers no document input listener");
+
+  input.type = "password";
+  await tick();
+  assert.equal(inputCount(), 1, "flipping a focused text field to password attaches input");
+  typeIntoFocused(env, input, "hunter2");
+  assert.equal(eye.host.style.display, "block");
+
+  input.type = "text";
+  await tick();
+  assert.equal(eye.host.style.display, "none");
+  assert.equal(inputCount(), 0, "flipping an unrevealed password field back to text detaches input");
+
+  env.document.activeElement = null;
+  env.document.dispatchEvent(new env.sandbox.Event("focusout", { target: input }));
+  env.flushTimers();
+  env.document.activeElement = input;
+  env.document.dispatchEvent(new env.sandbox.Event("focusin", { target: input }));
+  assert.equal(inputCount(), 0, "a previously typed field refocused as text skips the input listener");
+
+  input.type = "password";
+  await tick();
+  assert.equal(eye.host.style.display, "block");
+  assert.equal(inputCount(), 1, "flipping back to password while showing the eye re-attaches input");
+  typeIntoFocused(env, input, "");
+  assert.equal(eye.host.style.display, "none");
+
+  const broken = loadPageScript({
+    scriptPath: linuxScriptPath,
+    top: false,
+    overrides: {
+      MutationObserver: class {
+        observe() {
+          throw new Error("blocked");
+        }
+        disconnect() {}
+      },
+    },
+  });
+  vm.runInContext(EYE_PAGE, broken.context);
+  const fallbackInput = vm.runInContext("new HTMLInputElement()", broken.context);
+  broken.document.activeElement = fallbackInput;
+  broken.document.dispatchEvent(new broken.sandbox.Event("focusin", { target: fallbackInput }));
+  assert.equal(broken.listenerTypes(broken.document).filter((t) => t === "input").length, 1, "observer failure falls back to the input listener");
+});
+
+const linuxSitePeekClick = ({ scripted }) => {
+  const env = loadPageScript({ scriptPath: linuxScriptPath, top: true });
+  env.receive("peekConfig", JSON.stringify({ otherSites: true }));
+  vm.runInContext(`addEventListener("click", (e) => { if (!e.isTrusted) e.stopImmediatePropagation(); }, true);`, env.context);
+  const away = env.createHtmlLink({ href: "https://other.example/story" });
+  const path = [away, env.document, env.sandbox];
+  const along = [env.sandbox, env.document, away];
+  env.sandbox.dispatchEvent(new env.sandbox.MouseEvent("mousedown", { path, target: away, timeStamp: 10 }));
+  env.sandbox.dispatchEvent(new env.sandbox.MouseEvent("mouseup", { path, target: away, timeStamp: 12 }));
+  if (scripted) env.dispatchAlong(along, new env.sandbox.MouseEvent("click", { path, target: away, isTrusted: false, timeStamp: 12 }));
+  const click = new env.sandbox.MouseEvent("click", { path, target: away, isTrusted: true, timeStamp: 12 });
+  click.bubbles = true;
+  env.dispatchAlong(along, click);
+  env.flushTimers();
+  return { click, peeks: env.messages.filter((m) => m.kind === "peek") };
+};
+
+test("a trusted Linux site link click through capture and bubbling peeks the other site", () => {
+  const { click, peeks } = linuxSitePeekClick({ scripted: false });
+  assert.equal(click.defaultPrevented, true);
+  assert.equal(peeks.length, 1);
+  assert.equal(peeks[0].data.url, "https://other.example/story");
+});
+
+test("a scripted click cancels a pending Linux site peek at window capture ahead of page stopImmediatePropagation", () => {
+  const { click, peeks } = linuxSitePeekClick({ scripted: true });
+  assert.equal(click.defaultPrevented, false);
+  assert.deepEqual(peeks, []);
 });
