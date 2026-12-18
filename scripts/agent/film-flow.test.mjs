@@ -613,7 +613,7 @@ test("motion coverage uses distinct source slots before frame tap pads a constan
   }
 });
 
-test("before/after side-by-side filter graph trims each side to a shared action-relative time origin when readiness differs", async () => {
+test("sidebar coverage and trims align across legacy and timestamped taps despite 200ms writer lag", async () => {
   assert.deepEqual(computeSyncOffsets({ beforeAnchorSec: 1.05, afterAnchorSec: 2.45, leadInSec: 0.35 }), {
     beforeTrimSec: 0.7,
     afterTrimSec: 2.1,
@@ -661,6 +661,7 @@ test("before/after side-by-side filter graph trims each side to a shared action-
       assertMotionCoverage: (video, intervals) => {
         assert.equal(ffmpegCalls.length, 0);
         assert.equal(video, sideFramesLogs.at(-1).logPath.replace(".frames.txt", ".mp4"));
+        assertMotionCoverage(video, intervals, { probe: () => Array.from({ length: 180 }, (_, i) => i / DEFAULT_FPS) });
         motions.push(intervals.map(({ label, startSec, endSec }) => [label, Math.round(startSec * 1000), Math.round(endSec * 1000)]));
       },
       now: () => clockMs,
@@ -678,6 +679,7 @@ test("before/after side-by-side filter graph trims each side to a shared action-
         sideFramesLogs.push({
           logPath: join(env.ARDIA_FRAME_TAP, "window-0-0.frames.txt"),
           firstFrameWallMs,
+          inputSlots: [],
         });
       },
       connectSocket: async () => ({
@@ -688,11 +690,18 @@ test("before/after side-by-side filter graph trims each side to a shared action-
             const needed = statusPolls[sideIndex - 1];
             return currentPolls >= needed ? { started: true, windows: 1 } : { started: false, windows: 0 };
           }
+          const info = sideFramesLogs[sideIndex - 1];
+          const currentSlot = Math.round((clockMs - info.firstFrameWallMs) * DEFAULT_FPS / 1000);
+          if (method === "input") info.inputSlots.push(...Array.from({ length: 9 }, (_, i) => currentSlot + i));
           if (method === "quit") {
-            const info = sideFramesLogs[sideIndex - 1];
-            const durationMs = clockMs - info.firstFrameWallMs;
-            writeFileSync(info.logPath, `0.000 slot 0 dropped 0\n${durationMs.toFixed(3)} slot 120 dropped 0\n`);
-            const mtimeSec = clockMs / 1000;
+            const timestamped = sideIndex === 2;
+            const lines = [0, ...info.inputSlots, currentSlot].map((slot) => {
+              const ms = slot * 1000 / DEFAULT_FPS;
+              const stamp = timestamped ? ` capture_unix_ms ${info.firstFrameWallMs + Math.floor(ms)}` : "";
+              return `${ms.toFixed(3)} slot ${slot} dropped 0${stamp}\n`;
+            });
+            writeFileSync(info.logPath, lines.join(""));
+            const mtimeSec = (clockMs + (timestamped ? 200 : 0)) / 1000;
             utimesSync(info.logPath, mtimeSec, mtimeSec);
             return { quitting: true };
           }

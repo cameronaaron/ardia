@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { hash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -90,19 +91,32 @@ export function localReader(dir, emit, clock = Date.now) {
         const same = prev?.ino === ino && prev.dev === dev;
         if (same && size === prev.size && mtimeMs === prev.mtimeMs) continue;
         const append = same && size > prev.size;
-        const offset = initial ? size : append ? prev.offset : 0;
-        const floor = append ? start - 1 : prev?.last ?? start - 1;
-        let last = prev?.last ?? start - 1;
+        const offset = append ? prev.offset : 0;
+        const replay = append ? undefined : prev;
+        const seen = append ? prev.seen : new Map();
+        let last = prev?.last ?? start;
         const from = Math.max(offset, size - 8 * 1024 * 1024);
         const bytes = Buffer.allocUnsafe(size - from);
         const end = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, from)).lastIndexOf(10) + 1;
         for (const line of bytes.toString("utf8", 0, end).split("\n")) {
+          if (initial && !line.includes(String(start))) continue;
           const record = diagnostic(line);
-          if (!record || record.at <= floor || record.at > clock()) continue;
-          last = Math.max(last, record.at);
+          if (!record || record.at < (replay?.last ?? start) || record.at > (initial ? start : clock())) continue;
+          if (record.at > last) {
+            seen.clear();
+            last = record.at;
+          }
+          const key = hash("sha256", line);
+          if (record.at === last && (seen.size < 2048 || seen.has(key))) seen.set(key, (seen.get(key) ?? 0) + 1);
+          if (initial) continue;
+          const retained = record.at === replay?.last && replay.seen.get(key);
+          if (retained) {
+            replay.seen.set(key, retained - 1);
+            continue;
+          }
           emit(`${new Date(record.at).toISOString().slice(11, 23)}Z  ${record.text}`);
         }
-        files.set(name, { ino, dev, size, mtimeMs, offset: from + end, last });
+        files.set(name, { ino, dev, size, mtimeMs, offset: initial ? size : from + end, last, seen });
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       } finally {

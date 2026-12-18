@@ -1240,7 +1240,12 @@ function measureAnchorOffsetSec({ videoPath, launchMs, anchorWallMs, deps }) {
   const framesLogPath = videoPath.replace(/\.mp4$/, ".frames.txt");
   if (deps.pathExists(framesLogPath)) {
     try {
-      const lastSinceStartMs = parseLastFrameTimestampMs(deps.readFile(framesLogPath));
+      const frames = deps.readFile(framesLogPath);
+      const firstCaptureMs = Number(/^0(?:\.0+)? slot 0 dropped \d+ capture_unix_ms (\d+)\b/.exec(frames)?.[1]);
+      if (Number.isSafeInteger(firstCaptureMs) && firstCaptureMs > 0) {
+        return Math.max(0, anchorWallMs - firstCaptureMs) / 1000;
+      }
+      const lastSinceStartMs = parseLastFrameTimestampMs(frames);
       const mtimeMs = deps.statMtimeMs(framesLogPath);
       if (lastSinceStartMs !== null && Number.isFinite(mtimeMs)) {
         const videoStartWallMs = mtimeMs - lastSinceStartMs;

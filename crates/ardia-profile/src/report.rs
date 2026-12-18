@@ -327,12 +327,12 @@ pub fn perf_event(previous: &Totals, now: &Totals, interval: Duration) -> Map<St
     }
     for slot in FrameSlot::ALL {
         let index = *slot as usize;
+        let prefix = format!("frame_{}", slot.name());
+        now.fps[index].write(&previous.fps[index], &mut fields, &format!("{prefix}_"));
         let drawn = now.frame_counts[index][0].saturating_sub(previous.frame_counts[index][0]);
         if drawn == 0 {
             continue;
         }
-        let prefix = format!("frame_{}", slot.name());
-        now.fps[index].write(&previous.fps[index], &mut fields, &format!("{prefix}_"));
         fields.insert(format!("{prefix}_frames"), drawn.into());
         fields.insert(
             format!("{prefix}_late"),

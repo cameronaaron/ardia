@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ardia_profile::{
     FrameActivity, FrameCadence, FrameSlot, InputKind, InputLatency, PresentedFrame, WindowFrames,
@@ -80,6 +81,10 @@ fn continuing_input(activity: FrameActivity, animated: bool) -> Option<FrameActi
     }
 }
 
+fn frame_budget(display: Option<Duration>, minimum: Option<Duration>) -> Option<Duration> {
+    display.map(|interval| interval.max(minimum.unwrap_or_default()))
+}
+
 fn watch_window_with(
     frames: Rc<RefCell<WindowFrames>>,
     browser: Option<String>,
@@ -92,32 +97,33 @@ fn watch_window_with(
     let displayed = window.on_display_time(Arc::new(move |id, at| monitor.displayed(id, at)));
     let mut running = None;
     window
-        .on_frame_activity(move |timing, window, cx| {
+        .on_frame_activity(move |event, window, cx| {
             let drawable = displayed.as_ref().and_then(|slot| slot.take());
             let measured = displayed.is_none() || drawable.is_some();
             let refresh = if measured && window.is_visible() {
-                window.refresh_interval(cx)
+                frame_budget(window.refresh_interval(cx), event.minimum_interval)
             } else {
                 None
             };
-            let Some(timing) = timing else {
+            let Some(timing) = &event.timing else {
                 running = None;
                 cadence.submit_frame(
                     refresh,
                     FrameActivity::Animation,
                     true,
                     None,
-                    std::time::Duration::ZERO,
+                    event.started_at..event.submitted_at,
                     drawable,
                 );
                 return;
             };
             let frame = presented_frame(timing);
-            let dragging = crate::sidebar::drag::lifted_anywhere();
+            let dragging = browser.as_deref().is_some_and(|id| {
+                crate::sidebar::drag::with_drag(id, |drag| drag.grip.lift.is_lifted())
+            });
             if dragging {
                 ardia_profile::record(ardia_profile::Span::SidebarDragFrame, frame.draw());
             }
-            let origin = window.take_frame_origin();
             let input = window.take_frame_input().and_then(|(kind, when)| {
                 (timing.submitted_at.saturating_duration_since(when)
                     < std::time::Duration::from_millis(250))
@@ -140,7 +146,14 @@ fn watch_window_with(
                 })
             };
             running = continuing_input(activity, animated);
-            cadence.submit_frame(refresh, activity, animated, origin, frame.total(), drawable);
+            cadence.submit_frame(
+                refresh,
+                activity,
+                animated,
+                event.origin,
+                event.started_at..event.submitted_at,
+                drawable,
+            );
             if let Ok(mut frames) = frames.try_borrow_mut() {
                 frames.presented(&frame);
             }
@@ -229,11 +242,24 @@ impl Element for ProfiledRoot {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use gpui::{AppContext as _, DrawPhases, Render, TestAppContext, div};
 
     use super::*;
+
+    #[test]
+    fn frame_budget_respects_pacing_without_inventing_a_display() {
+        let display = Some(Duration::from_micros(16_667));
+        let inactive = Some(Duration::from_micros(33_333));
+        assert_eq!(frame_budget(display, inactive), inactive);
+        assert_eq!(frame_budget(display, None), display);
+        assert_eq!(
+            frame_budget(display, Some(Duration::from_millis(8))),
+            display
+        );
+        assert_eq!(frame_budget(None, inactive), None);
+    }
 
     #[test]
     fn an_unrelated_animation_cannot_keep_a_completed_swipe_or_drag_alive() {

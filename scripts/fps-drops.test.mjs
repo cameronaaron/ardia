@@ -63,6 +63,34 @@ test("local reads skip history, malformed rows and arbitrary context while keepi
   assert.doesNotMatch(lines.join(" "), /secret|private|https/);
 });
 
+test("retention delivers only fresh records at the last millisecond, including identical diagnostics", (t) => {
+  const { dir, file, reader, lines } = fixture(t);
+  mkdirSync(dir);
+  const first = record(start);
+  const history = first.replace("secret-id", "secret-history");
+  const second = first.replace("secret-id", "secret-other");
+  writeFileSync(file, history);
+  const scan = reader();
+  appendFileSync(file, first);
+  scan();
+  const replace = (rows) => {
+    writeFileSync(file + ".tmp", rows);
+    renameSync(file + ".tmp", file);
+    scan();
+  };
+  replace(history + first + slow() + dead());
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /slow frame/);
+  assert.match(lines[2], /suspected dead click/);
+  replace(slow() + dead() + second);
+  assert.equal(lines.length, 4);
+  assert.equal(lines[3], lines[0]);
+  replace(slow() + dead() + second + second);
+  replace(slow() + dead() + second + second);
+  assert.equal(lines.length, 5);
+  assert.doesNotMatch(lines.join(" "), /secret|private|https/);
+});
+
 test("atomic retention, in-place truncation and a UTC rollover deliver new drops once", (t) => {
   const { dir, file, reader, lines, advance } = fixture(t);
   const scan = reader();
