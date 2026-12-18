@@ -56,7 +56,9 @@ use std::{
     mem,
     mem::MaybeUninit,
     ops::Range,
-    ptr, slice,
+    ptr,
+    rc::Rc,
+    slice,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -749,6 +751,11 @@ pub type DeferredPresentReady = Arc<dyn Fn() + Send + Sync>;
 
 type DisplayTimeHandler = dyn Fn(ptr::NonNull<ProtocolObject<dyn MTLDrawable>>);
 
+struct DisplayTimeObserver {
+    submitted: Rc<Cell<Option<usize>>>,
+    handler: RcBlock<DisplayTimeHandler>,
+}
+
 fn display_time(seconds: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(seconds)
         .ok()
@@ -892,7 +899,7 @@ pub struct MetalRenderer {
     shows_native_views: bool,
     transaction_presents_handed_off: u64,
     display_refresh_interval: f64,
-    display_time_handler: Option<RcBlock<DisplayTimeHandler>>,
+    display_time_observer: Option<DisplayTimeObserver>,
     deferred_present_ready: Option<DeferredPresentReady>,
     deferred_present: Option<DeferredPresent>,
     composited_targets: Vec<CompositedTarget>,
@@ -1264,7 +1271,7 @@ impl MetalRenderer {
             shows_native_views: false,
             transaction_presents_handed_off: 0,
             display_refresh_interval: 0.,
-            display_time_handler: None,
+            display_time_observer: None,
             deferred_present_ready: None,
             deferred_present: None,
             composited_targets: Vec::new(),
@@ -1585,8 +1592,9 @@ impl MetalRenderer {
             }
             self.composited_frames += 1;
         }
-        if let Some(handler) = &self.display_time_handler {
-            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(handler)) };
+        if let Some(observer) = &self.display_time_observer {
+            observer.submitted.set(Some(drawable.drawableID()));
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&observer.handler)) };
         }
         if self.presents_with_transaction {
             self.present_in_transaction(&command_buffer, drawable, composited, layer, layer_opaque);
@@ -1682,15 +1690,23 @@ impl MetalRenderer {
     }
 
     #[allow(missing_docs)]
-    pub fn set_display_time_callback(&mut self, callback: Arc<dyn Fn(Duration) + Send + Sync>) {
-        self.display_time_handler = Some(RcBlock::new(
-            move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
-                let seconds = unsafe { drawable.as_ref() }.presentedTime();
-                if let Some(time) = display_time(seconds) {
-                    callback(time);
-                }
-            },
-        ));
+    pub fn set_display_time_callback(
+        &mut self,
+        callback: Arc<dyn Fn(usize, Duration) + Send + Sync>,
+    ) -> Rc<Cell<Option<usize>>> {
+        let submitted = Rc::new(Cell::new(None));
+        self.display_time_observer = Some(DisplayTimeObserver {
+            submitted: submitted.clone(),
+            handler: RcBlock::new(
+                move |drawable: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    let drawable = unsafe { drawable.as_ref() };
+                    if let Some(time) = display_time(drawable.presentedTime()) {
+                        callback(drawable.drawableID(), time);
+                    }
+                },
+            ),
+        });
+        submitted
     }
 
     #[allow(missing_docs)]
@@ -5751,7 +5767,7 @@ mod tests {
 
             #[unsafe(method(drawableID))]
             fn drawable_id(&self) -> usize {
-                0
+                73
             }
         }
 
@@ -5893,14 +5909,15 @@ mod tests {
         let presents = Arc::new(AtomicUsize::new(0));
         let drawable = RecordedDrawable::new(texture, presents.clone());
         let display_times = Arc::new(Mutex::new(Vec::new()));
-        renderer.set_display_time_callback({
+        let replaced = renderer.set_display_time_callback({
             let display_times = display_times.clone();
-            Arc::new(move |_| display_times.lock().push(Duration::ZERO))
+            Arc::new(move |id, _| display_times.lock().push((id, Duration::ZERO)))
         });
-        renderer.set_display_time_callback({
+        let submitted = renderer.set_display_time_callback({
             let display_times = display_times.clone();
-            Arc::new(move |time| display_times.lock().push(time))
+            Arc::new(move |id, time| display_times.lock().push((id, time)))
         });
+        assert_eq!(submitted.get(), None);
         let readied = Arc::new(AtomicUsize::new(0));
         renderer.set_deferred_present_ready(Some({
             let readied = readied.clone();
@@ -5918,6 +5935,10 @@ mod tests {
             .draw(&Scene::default())
             .context("a submitted frame")?;
         assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(replaced.get(), None);
+        let id = submitted.take().context("the submitted drawable ID")?;
+        assert_eq!(id, 73);
+        assert_eq!(submitted.take(), None);
         assert_eq!(renderer.transaction_presents_handed_off(), 1);
         let deferred = renderer
             .take_deferred_present()
@@ -5939,7 +5960,7 @@ mod tests {
         );
         assert!(display_times.lock().is_empty());
         deferred.present();
-        assert_eq!(*display_times.lock(), [Duration::from_millis(42_125)]);
+        assert_eq!(*display_times.lock(), [(id, Duration::from_millis(42_125))]);
         assert_eq!(presents.load(Ordering::SeqCst), 1);
         Ok(())
     }

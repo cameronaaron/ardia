@@ -73,6 +73,13 @@ fn watch(slot: FrameSlot, browser: Option<String>, window: &Window, cx: &App) {
     );
 }
 
+fn continuing_input(activity: FrameActivity, animated: bool) -> Option<FrameActivity> {
+    match activity {
+        FrameActivity::ProfileSwipe | FrameActivity::TabDrag => None,
+        _ => animated.then_some(activity),
+    }
+}
+
 fn watch_window_with(
     frames: Rc<RefCell<WindowFrames>>,
     browser: Option<String>,
@@ -82,10 +89,29 @@ fn watch_window_with(
     let slot = frames.borrow().slot();
     let cadence = Arc::new(FrameCadence::new(slot));
     let monitor = Arc::clone(&cadence);
-    let displayed = window.on_display_time(Arc::new(move |at| monitor.displayed(at)));
+    let displayed = window.on_display_time(Arc::new(move |id, at| monitor.displayed(id, at)));
     let mut running = None;
     window
-        .on_frame_presented(move |timing, window, cx| {
+        .on_frame_activity(move |timing, window, cx| {
+            let drawable = displayed.as_ref().and_then(|slot| slot.take());
+            let measured = displayed.is_none() || drawable.is_some();
+            let refresh = if measured && window.is_visible() {
+                window.refresh_interval(cx)
+            } else {
+                None
+            };
+            let Some(timing) = timing else {
+                running = None;
+                cadence.submit_frame(
+                    refresh,
+                    FrameActivity::Animation,
+                    true,
+                    None,
+                    std::time::Duration::ZERO,
+                    drawable,
+                );
+                return;
+            };
             let frame = presented_frame(timing);
             let dragging = crate::sidebar::drag::lifted_anywhere();
             if dragging {
@@ -113,20 +139,8 @@ fn watch_window_with(
                     FrameActivity::Redraw
                 })
             };
-            running = animated.then_some(activity);
-            let refresh = if window.is_visible() {
-                window.refresh_interval(cx)
-            } else {
-                None
-            };
-            cadence.submit_frame(
-                refresh,
-                activity,
-                animated,
-                origin,
-                frame.total(),
-                displayed,
-            );
+            running = continuing_input(activity, animated);
+            cadence.submit_frame(refresh, activity, animated, origin, frame.total(), drawable);
             if let Ok(mut frames) = frames.try_borrow_mut() {
                 frames.presented(&frame);
             }
@@ -220,6 +234,17 @@ mod tests {
     use gpui::{AppContext as _, DrawPhases, Render, TestAppContext, div};
 
     use super::*;
+
+    #[test]
+    fn an_unrelated_animation_cannot_keep_a_completed_swipe_or_drag_alive() {
+        assert_eq!(continuing_input(FrameActivity::ProfileSwipe, true), None);
+        assert_eq!(continuing_input(FrameActivity::TabDrag, true), None);
+        assert_eq!(
+            continuing_input(FrameActivity::Scroll, true),
+            Some(FrameActivity::Scroll)
+        );
+        assert_eq!(continuing_input(FrameActivity::Scroll, false), None);
+    }
 
     #[test]
     fn a_presented_frame_keeps_gpui_phases_and_hand_off() {

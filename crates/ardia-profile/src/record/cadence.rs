@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const CAPACITY: usize = 128;
+const IN_FLIGHT: usize = 8;
 static REPORTING: AtomicBool = AtomicBool::new(false);
 static EVENTS: Mutex<VecDeque<DropEvent>> = Mutex::new(VecDeque::new());
 static STATS: Mutex<[WindowFps; FrameSlot::COUNT]> =
@@ -276,18 +277,59 @@ pub(crate) fn take_fps_events(since_ns: u64) -> Vec<(&'static str, Map<String, V
 #[derive(Default)]
 struct Stream {
     demand: Option<Demand>,
-    last: Option<(Duration, Demand)>,
+    pending: [Option<(usize, Demand)>; IN_FLIGHT],
+    len: usize,
+    metal: bool,
+    last_at: Duration,
+    last: Option<Demand>,
     debt_us: i64,
     recovery: u8,
 }
 
 impl Stream {
-    fn observe(&mut self, at: Duration) -> Option<(Demand, FrameActivity, u64, u64, bool)> {
-        let frame = self.demand?;
-        if self.last.is_some_and(|(last, _)| at <= last) {
+    fn queue(&mut self, id: usize, frame: Demand) {
+        if self.pending[..self.len]
+            .iter()
+            .flatten()
+            .any(|(key, _)| *key == id)
+        {
+            self.len = 0;
+            self.last = None;
+            return;
+        }
+        if self.len == IN_FLIGHT {
+            self.len = 0;
+            self.last = None;
+        }
+        self.pending[self.len] = Some((id, frame));
+        self.len += 1;
+    }
+
+    fn take(&mut self, id: usize) -> Option<Demand> {
+        let index = self.pending[..self.len]
+            .iter()
+            .position(|item| item.is_some_and(|(key, _)| key == id))?;
+        let (_, frame) = self.pending[index].take()?;
+        self.pending.copy_within(index + 1..self.len, 0);
+        self.len -= index + 1;
+        Some(frame)
+    }
+
+    fn observe(
+        &mut self,
+        at: Duration,
+        frame: Option<Demand>,
+    ) -> Option<(Demand, FrameActivity, u64, u64, bool)> {
+        if at <= self.last_at {
             return None;
         }
-        let (last, previous) = self.last.replace((at, frame))?;
+        let last = std::mem::replace(&mut self.last_at, at);
+        let previous = std::mem::replace(&mut self.last, frame);
+        let (Some(previous), Some(frame)) = (previous, frame) else {
+            self.debt_us = 0;
+            self.recovery = 0;
+            return None;
+        };
         let gap_us = (at - last).as_micros() as u64;
         if previous.budget_us != frame.budget_us
             || previous.period != frame.period
@@ -336,6 +378,7 @@ impl Stream {
 pub struct FrameCadence {
     slot: FrameSlot,
     stream: Mutex<Stream>,
+    interrupted: AtomicBool,
 }
 
 impl FrameCadence {
@@ -343,7 +386,19 @@ impl FrameCadence {
         Self {
             slot,
             stream: Mutex::new(Stream::default()),
+            interrupted: AtomicBool::new(false),
         }
+    }
+
+    fn try_stream(&self) -> Option<parking_lot::MutexGuard<'_, Stream>> {
+        let Some(mut stream) = self.stream.try_lock() else {
+            self.interrupted.store(true, Ordering::Release);
+            return None;
+        };
+        if self.interrupted.swap(false, Ordering::AcqRel) {
+            *stream = Stream::default();
+        }
+        Some(stream)
     }
 
     pub fn submit(
@@ -351,7 +406,7 @@ impl FrameCadence {
         refresh: Option<Duration>,
         next: Option<FrameActivity>,
         work: Duration,
-        displayed: bool,
+        drawable: Option<usize>,
     ) {
         self.submit_frame(
             refresh,
@@ -359,7 +414,7 @@ impl FrameCadence {
             next.is_some(),
             None,
             work,
-            displayed,
+            drawable,
         );
     }
 
@@ -370,9 +425,9 @@ impl FrameCadence {
         continuous: bool,
         site: Option<&'static std::panic::Location<'static>>,
         work: Duration,
-        displayed: bool,
+        drawable: Option<usize>,
     ) {
-        let Some(mut stream) = self.stream.try_lock() else {
+        let Some(mut stream) = self.try_stream() else {
             return;
         };
         let Some(budget_us) = refresh
@@ -382,6 +437,12 @@ impl FrameCadence {
             *stream = Stream::default();
             return;
         };
+        if stream.metal != drawable.is_some() {
+            *stream = Stream {
+                metal: drawable.is_some(),
+                ..Stream::default()
+            };
+        }
         let stamp = now_ns();
         let demand = Demand {
             budget_us,
@@ -403,19 +464,26 @@ impl FrameCadence {
             self.enqueue(demand, activity, false, 0, 0);
         }
         stream.demand = Some(demand);
-        if !displayed {
-            self.observe(&mut stream, Duration::from_nanos(stamp), false);
+        if let Some(id) = drawable {
+            stream.queue(id, demand);
+        } else {
+            self.observe(&mut stream, Duration::from_nanos(stamp), Some(demand));
         }
     }
 
-    pub fn displayed(&self, at: Duration) {
-        if let Some(mut stream) = self.stream.try_lock() {
-            self.observe(&mut stream, at, true);
+    pub fn displayed(&self, id: usize, at: Duration) {
+        if let Some(mut stream) = self.try_stream()
+            && stream.metal
+            && at > stream.last_at
+        {
+            let frame = stream.take(id);
+            self.observe(&mut stream, at, frame);
         }
     }
 
-    fn observe(&self, stream: &mut Stream, at: Duration, displayed: bool) {
-        let Some((frame, activity, gap_us, missed, first)) = stream.observe(at) else {
+    fn observe(&self, stream: &mut Stream, at: Duration, demand: Option<Demand>) {
+        let displayed = stream.metal;
+        let Some((frame, activity, gap_us, missed, first)) = stream.observe(at, demand) else {
             return;
         };
         let Some(_deciding) = Deciding::begin() else {
@@ -493,9 +561,9 @@ mod tests {
                 Some(Duration::from_nanos(8_333_333)),
                 Some(FrameActivity::ProfileSwipe),
                 Duration::from_micros(2750),
-                true,
+                Some(n as usize),
             );
-            cadence.displayed(Duration::from_nanos(n * 8_333_333_u64));
+            cadence.displayed(n as usize, Duration::from_nanos(n * 8_333_333_u64));
         };
         submit(1);
         submit(2);
@@ -536,6 +604,102 @@ mod tests {
     }
 
     #[test]
+    fn displayed_drawables_keep_their_own_work_and_count_skipped_presentations() {
+        let _guard = crate::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
+        let clock = record::freeze_clock(1_000_000);
+        let mut reporter = Telemetry::new(clock.now());
+        let mut tick = || reporter.tick(Some("a"), clock.now(), TELEMETRY_INTERVAL);
+        assert!(tick().is_empty());
+        let cadence = FrameCadence::new(FrameSlot::Main);
+        let budget = Duration::from_millis(10);
+        let submit = |id, activity| {
+            cadence.submit(
+                Some(budget),
+                Some(activity),
+                Duration::from_millis(id as u64 + 1),
+                Some(id),
+            )
+        };
+        submit(0, FrameActivity::ProfileSwipe);
+        submit(1, FrameActivity::TabDrag);
+        submit(2, FrameActivity::Animation);
+        cadence.displayed(0, budget);
+        cadence.displayed(1, budget * 3);
+        let events = tick();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1["activity"], "profile_swipe");
+        assert_eq!(events[0].1["work_us"], 2_000);
+        cadence.displayed(2, budget * 4);
+        submit(3, FrameActivity::Scroll);
+        submit(4, FrameActivity::Keyboard);
+        cadence.displayed(4, budget * 6);
+        cadence.displayed(3, budget * 5);
+        cadence.displayed(4, budget * 6);
+        let window = fps_totals()[FrameSlot::Main as usize];
+        assert_eq!((window.total.intervals, window.total.missed), (3, 2));
+        assert_eq!(
+            window.activity[FrameActivity::TabDrag as usize].intervals,
+            1
+        );
+        assert_eq!(window.activity[FrameActivity::Animation as usize].missed, 1);
+        assert_eq!(window.activity[FrameActivity::Scroll as usize].intervals, 0);
+    }
+
+    #[test]
+    fn lost_measurements_never_invent_display_stalls() {
+        let _guard = crate::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
+        let _clock = record::freeze_clock(1_000_000);
+        let cadence = FrameCadence::new(FrameSlot::Main);
+        let budget = Duration::from_millis(10);
+        let submit = |id| {
+            cadence.submit(
+                Some(budget),
+                Some(FrameActivity::ProfileSwipe),
+                Duration::ZERO,
+                Some(id),
+            )
+        };
+        let show = |id, n| cadence.displayed(id, budget * n);
+        submit(1);
+        show(1, 1);
+        submit(2);
+        {
+            let _busy = cadence.stream.lock();
+            show(2, 2);
+        }
+        submit(3);
+        show(3, 3);
+        submit(4);
+        show(99, 4);
+        show(4, 5);
+        {
+            let _busy = cadence.stream.lock();
+            submit(5);
+        }
+        submit(6);
+        show(6, 7);
+        for id in 7..=7 + IN_FLIGHT {
+            submit(id);
+        }
+        show(7 + IN_FLIGHT, 20);
+        submit(40);
+        submit(40);
+        show(40, 22);
+        submit(41);
+        show(41, 23);
+        submit(42);
+        show(42, 24);
+        let row = fps_totals()[FrameSlot::Main as usize].total;
+        assert_eq!((row.intervals, row.missed, row.dips), (1, 0, 0));
+    }
+
+    #[test]
     fn single_frame_work_and_interactive_swipes_have_distinct_reports() {
         let _guard = crate::tests::GLOBALS
             .lock()
@@ -553,7 +717,7 @@ mod tests {
                 false,
                 Some(std::panic::Location::caller()),
                 Duration::from_micros(us),
-                false,
+                None,
             );
         };
         emit(FrameActivity::from_input("key_down").unwrap(), 9_200);
@@ -596,7 +760,7 @@ mod tests {
                 (hz > 0).then(|| Duration::from_secs(1) / hz),
                 next,
                 Duration::ZERO,
-                false,
+                None,
             );
         };
         emit(60, None, 0);

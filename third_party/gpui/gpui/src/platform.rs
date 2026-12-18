@@ -69,6 +69,7 @@ use std::io::Cursor;
 use std::ops;
 use std::time::Duration;
 use std::{
+    cell::Cell,
     ffi::OsString,
     fmt::{self, Debug},
     ops::Range,
@@ -1722,8 +1723,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
 
     #[allow(missing_docs)]
-    fn on_display_time(&self, _callback: Arc<dyn Fn(Duration) + Send + Sync>) -> bool {
-        false
+    fn on_display_time(
+        &self,
+        _callback: Arc<dyn Fn(usize, Duration) + Send + Sync>,
+    ) -> Option<Rc<Cell<Option<usize>>>> {
+        None
     }
 
     /// Sets the callback that receives this window's input latency samples on

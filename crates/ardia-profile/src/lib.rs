@@ -1177,10 +1177,10 @@ mod overhead {
                         Some(tick),
                         Some(FrameActivity::ProfileSwipe),
                         Duration::from_millis(2),
-                        true,
+                        Some(i as usize),
                     );
                     at += tick * if i % 60 == 0 { 2 } else { 1 };
-                    cadence.displayed(at);
+                    cadence.displayed(i as usize, at);
                 }
             });
             println!("cadence enabled={enabled} submit+display {cost:.1} ns/frame");

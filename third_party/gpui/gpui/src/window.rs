@@ -498,7 +498,8 @@ impl Drop for ElementArenaScope {
     }
 }
 
-type FramePresentedObserver = Box<dyn FnMut(&WindowFrameTiming, &mut Window, &mut App) -> bool>;
+type FramePresentedObserver =
+    Box<dyn FnMut(Option<&WindowFrameTiming>, &mut Window, &mut App) -> bool>;
 
 type InputLatencyObserver = Box<dyn FnMut(&InputLatencySample, &mut Window, &mut App) -> bool>;
 
@@ -4193,6 +4194,18 @@ impl Window {
         &self,
         mut callback: impl FnMut(&WindowFrameTiming, &mut Window, &mut App) + 'static,
     ) -> Subscription {
+        self.on_frame_activity(move |timing, window, cx| {
+            if let Some(timing) = timing {
+                callback(timing, window, cx);
+            }
+        })
+    }
+
+    #[allow(missing_docs)]
+    pub fn on_frame_activity(
+        &self,
+        mut callback: impl FnMut(Option<&WindowFrameTiming>, &mut Window, &mut App) + 'static,
+    ) -> Subscription {
         self.frame_presented_observers
             .insert(Box::new(move |timing, window, cx| {
                 callback(timing, window, cx);
@@ -4236,7 +4249,10 @@ impl Window {
     }
 
     #[allow(missing_docs)]
-    pub fn on_display_time(&self, callback: Arc<dyn Fn(Duration) + Send + Sync>) -> bool {
+    pub fn on_display_time(
+        &self,
+        callback: Arc<dyn Fn(usize, Duration) + Send + Sync>,
+    ) -> Option<Rc<Cell<Option<usize>>>> {
         self.platform_window.on_display_time(callback)
     }
 
@@ -4254,23 +4270,23 @@ impl Window {
         submitted_at: Instant,
         cx: &mut App,
     ) {
-        let Some(frame) = self.unpresented_frame.take() else {
-            return;
-        };
-        if self.frame_presented_observers.is_empty() {
+        let frame = self.unpresented_frame.take();
+        if self.frame_presented_observers.is_empty()
+            || (frame.is_none() && self.scene_animation_interval.get().is_none())
+        {
             return;
         }
-        let timing = WindowFrameTiming {
+        let timing = frame.map(|frame| WindowFrameTiming {
             draw_start: frame.draw_start,
             layout_start: frame.layout_start,
             phases: frame.phases,
             draw_end: frame.draw_end,
             submitted_at,
             target_presented_at,
-        };
+        });
         self.frame_presented_observers
             .clone()
-            .retain(|callback| callback(&timing, self, cx));
+            .retain(|callback| callback(timing.as_ref(), self, cx));
     }
 
     /// Registers a callback to be invoked when the window appearance changes.
@@ -13367,7 +13383,11 @@ mod tests {
         let window = cx.add_window(|_, _| EmptyView);
         window
             .update(cx, |_, window, cx| {
-                assert!(!window.on_display_time(std::sync::Arc::new(|_| unreachable!())));
+                assert!(
+                    window
+                        .on_display_time(std::sync::Arc::new(|_, _| unreachable!()))
+                        .is_none()
+                );
                 window.request_redraw();
                 assert!(window.wants_frame());
                 assert!(!window.has_pending_animation());
@@ -13379,6 +13399,34 @@ mod tests {
                     .scene_animation_interval
                     .set(Some(Duration::from_millis(8)));
                 assert!(window.has_pending_animation());
+                window.scene_animation_interval.set(None);
+            })
+            .expect("window");
+    }
+
+    #[gpui::test]
+    fn scene_animation_presentations_preserve_draw_counts_and_ignore_static_repeats(
+        cx: &mut TestAppContext,
+    ) {
+        let window = cx.add_window(|_, _| EmptyView);
+        window
+            .update(cx, |_, window, cx| {
+                let observed = std::rc::Rc::new(std::cell::Cell::new(0));
+                let count = observed.clone();
+                let _draw = window.on_frame_presented(|_, _, _| panic!("no redraw occurred"));
+                let _activity = window.on_frame_activity(move |timing, _, _| {
+                    assert!(timing.is_none());
+                    count.set(count.get() + 1);
+                });
+                window.unpresented_frame.take();
+                window.scene_animation_interval.set(None);
+                window.report_presented_frame(None, cx);
+                assert_eq!(observed.get(), 0);
+                window
+                    .scene_animation_interval
+                    .set(Some(Duration::from_millis(33)));
+                window.report_presented_frame(None, cx);
+                assert_eq!(observed.get(), 1);
                 window.scene_animation_interval.set(None);
             })
             .expect("window");
