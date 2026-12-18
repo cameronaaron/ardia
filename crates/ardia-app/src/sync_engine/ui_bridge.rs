@@ -312,7 +312,7 @@ fn warm(coordinator: &AppCoordinator) {
             );
             ardia_telemetry::counts::add_for(consent.as_ref(), "sync_cold_inits", 1);
             if let Some(coordinator) = me.upgrade() {
-                coordinator.post(move |coordinator| install(coordinator, engine, shared));
+                coordinator.post_under(consent, move |app| install(app, engine, shared));
             }
         });
     if let Err(problem) = spawned {
@@ -368,6 +368,7 @@ fn install(
         bridge.shared_folders = Some(shared.clone());
         std::mem::take(&mut bridge.sync_init.choices)
     };
+    super::folder_watch::SyncFolderWatch::installed(coordinator, &engine);
     for choice in held {
         apply_choice(&engine, choice);
     }

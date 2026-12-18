@@ -160,6 +160,30 @@ test("Settings uses shared Design System controls and themed values", () => {
   }
 });
 
+function rawSettingsMenu(path, text) {
+  let code = maskLiterals(production(text));
+  if (path === `${ui}/settings/fitted_menu.rs`) {
+    const show = rustFns(code).find((fn) => fn.name === "show")?.body ?? "";
+    const guarded = /host\.native_menus\(\)\s*&&\s*let Some\(reply\) = host\.show_menu\(/;
+    if (show.includes("popup.update(")) code = code.replace(show, show.replace(guarded, ""));
+  }
+  if (path === `${ui}/settings/sync_sheets.rs`) {
+    const sync = rustFns(code).find((fn) => fn.name === "show_menu")?.body ?? "";
+    code = code.replace(sync, sync.replace(/view\.host\.show_menu\(items\)/, ""));
+  }
+  return /\.\s*show_menu\s*\(/.test(code);
+}
+
+test("Settings and theme editors route native menus through the fitted fallback", () => {
+  const editors = ["theme_editor", "ntp/personalize", "onboarding/mod"].map((name) => `${ui}/${name}.rs`);
+  const paths = [...rust(`${ui}/settings`), ...rust(`${ui}/theme_editor`), ...editors];
+  const raw = "fn open() { view.host\n    .show_menu(items); }";
+  assert.ok(rawSettingsMenu(`${ui}/settings/fitted_menu.rs`, raw));
+  assert.ok(rawSettingsMenu(`${ui}/settings/sync_sheets.rs`, raw));
+  assert.deepEqual(paths.filter((path) => rawSettingsMenu(path, read(path))), [],
+    "Use Popup::show so hosts without native menus still get a choice");
+});
+
 const settingsTargets = () => {
   const rows = read(`${ui}/settings/rows.rs`);
   const navigation = read(`${ui}/settings/navigation.rs`);
@@ -226,7 +250,7 @@ test("shared control functions require a rendered gallery example", () => {
     ["multiline_field_box", "multiline_text_field("], ["keyboard_only", "Segmented::new("],
     ["keycap", "KeyCap::new("], ["badge", "Badge::new("],
     ["surface", "popover_panel("], ["hover_card", "hover_card_surface("],
-    ["panel_triangle_glass", "site_controls_panel("],
+    ["popover", "pointed_popover("],
   ]);
   for (const [name, parent] of via) {
     assert.ok(names.has(name), "remove stale gallery mapping for " + name);
@@ -619,10 +643,13 @@ function attributesBefore(text) {
   return attributes;
 }
 
+const rustFnQualifiers = String.raw`(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?`;
+const rustFnDeclaration = new RegExp(String.raw`^\s*${rustFnQualifiers}fn\s+(\w+)`);
+
 function rustFns(code) {
   const lines = code.split("\n");
   const starts = lines.flatMap((line, at) => {
-    const named = /^\s*(?:pub(?:\([^)]*\))?\s+)?fn\s+(\w+)/.exec(line);
+    const named = rustFnDeclaration.exec(line);
     return named ? [{ name: named[1], at }] : [];
   });
   return starts.map(({ name, at }, index) => {
@@ -2652,3 +2679,82 @@ if (process.argv.includes("--update-design-baseline")) {
   console.log(`wrote ${designBaselinePath}`);
   process.exit(0);
 }
+
+const pluginUpdatePaths = [
+  `${app}/plugins/v3/manager_updates.rs`,
+  `${app}/plugins/v3/manager_upgrade.rs`,
+  `${app}/plugins/v3/manager_catalog.rs`,
+  `${app}/plugins/v3/manager_delivery.rs`,
+  `${app}/plugins/v3/official.rs`,
+  `${app}/plugins/v3/migrate.rs`,
+  `${app}/plugins/after_update.rs`,
+];
+const turnsPluginOff = /\bturn_off\s*\(|\.disable\s*\(\s*\)|Activation::Disabled|\bset_toggle\s*\(|\bset_grant\s*\(|AccessToggle::Enabled\s*,\s*false|\bforget\s*\(\s*name\s*\)/;
+const pluginOffExemptions = { uninstall_official_locked: /\bforget\s*\(\s*name\s*\)/ };
+
+function pluginUpdateTurnOffs(source) {
+  const code = maskLiterals(production(source));
+  return rustFns(code).flatMap(({ name, body }) => body.split("\n").flatMap((line) => {
+    const hit = turnsPluginOff.exec(line);
+    if (!hit || pluginOffExemptions[name]?.test(hit[0])) return [];
+    return [`${name}: ${line.trim()}`];
+  }));
+}
+
+function callersOf(paths, call, source = read) {
+  const pattern = new RegExp(String.raw`(?<!fn\s)\b${call}\s*\(`);
+  return paths.flatMap((path) => rustFns(maskLiterals(production(source(path))))
+    .filter(({ body }) => pattern.test(body.replace(new RegExp(String.raw`^\s*${rustFnQualifiers}fn\s+${call}\b`), "")))
+    .map(({ name }) => `${path.replace(`${app}/`, "")}#${name}`));
+}
+
+test("browser-update plugin updates never turn an enabled plugin off", () => {
+  assert.deepEqual(pluginUpdatePaths.flatMap((path) => pluginUpdateTurnOffs(read(path)).map((hit) => `${path}: ${hit}`)), [],
+    "a plugin update keeps every enabled plugin enabled; only the user's toggle or an uninstall turns one off");
+});
+
+test("an intact official copy Ardia installed keeps running after a browser update moves its pin", () => {
+  const trusted = functionBody(production(read(`${app}/plugins/v3/official.rs`)), "trusted_copy");
+  assert.ok(trusted, "trusted_copy exists");
+  assert.doesNotMatch(trusted, /\.trusts\s*\(/, "a pin bump must not stop the copy that still matches its receipt before its update lands");
+});
+
+test("the plugin turn-off rule rejects every way an update could switch a plugin off", () => {
+  const offenders = [
+    "fn a() { book.turn_off(id); }",
+    "fn b() { grants.disable(); }",
+    "fn c() { let x = Activation::Disabled; }",
+    "fn d() { self.set_toggle(id, AccessToggle::Enabled, false, \"\"); }",
+    "fn e() { self.set_grant(id, AccessToggle::Enabled, false); }",
+    "fn f() { self.write_book(|book| book.forget(name)); }",
+  ];
+  for (const source of offenders) assert.equal(pluginUpdateTurnOffs(source).length, 1, source);
+  assert.deepEqual(pluginUpdateTurnOffs("fn uninstall_official_locked() { book.forget(name); }"), []);
+  assert.deepEqual(pluginUpdateTurnOffs("async fn h() { book.turn_off(id); }"), ["h: async fn h() { book.turn_off(id); }"]);
+  assert.deepEqual(pluginUpdateTurnOffs("pub(super) async unsafe fn i() {\n    grants.disable();\n}"), ["i: grants.disable();"]);
+  assert.deepEqual(pluginUpdateTurnOffs("pub async fn uninstall_official_locked() {\n    book.forget(name);\n    book.turn_off(id);\n}"), ["uninstall_official_locked: book.turn_off(id);"]);
+  assert.deepEqual(pluginUpdateTurnOffs("async fn uninstall_official() {\n    book.forget(name);\n}"), ["uninstall_official: book.forget(name);"]);
+  assert.deepEqual(pluginUpdateTurnOffs("fn g() { book.turn_on_with_access(&manifest); }"), []);
+});
+
+test("browser-update plugin updates run once from the plugin start thread under consent", () => {
+  const paths = rust(app);
+  assert.deepEqual(callersOf(paths, "update_plugins_for_browser"), ["plugins/v3/manager.rs#start"]);
+  assert.deepEqual(callersOf(paths, "update_officials_at_start"), ["plugins/v3/manager_upgrade.rs#update_plugins_for_browser"]);
+  assert.deepEqual(callersOf(paths, "upgrade_legacy_officials"), ["plugins/v3/manager_updates.rs#update_officials_at_start"]);
+  const background = functionBody(production(read(`${app}/plugins/v3/mod.rs`)), "start_in_background");
+  assert.ok(background, "start_in_background exists");
+  assert.match(background, /crate::counted::thread_under\(\s*"ardia-plugins-v3-start",\s*crate::counted::token\(\),\s*move \|\| \{[^}]*\}\s*manager\.start\(\)\s*\},\s*\);/);
+  assert.match(background, /manager\.start\(\)/);
+  const starts = paths.flatMap((path) => (production(read(path)).match(/\bmanager\.start\(\)/g) ?? []).map(() => path));
+  assert.deepEqual(starts, [`${app}/plugins/v3/mod.rs`], "the v3 manager starts only on its counted background thread");
+});
+
+test("the plugin update caller rule sees direct calls and ignores the definition", () => {
+  const sources = {
+    "a.rs": "fn start() { self.update_plugins_for_browser(v); }\nfn update_plugins_for_browser() {}\n",
+    "b.rs": "fn elsewhere() { manager.update_plugins_for_browser(v); }\n",
+    "c.rs": "async fn extra() { manager.update_plugins_for_browser(v); }\npub(crate) async fn update_plugins_for_browser() {}\n",
+  };
+  assert.deepEqual(callersOf(Object.keys(sources), "update_plugins_for_browser", (path) => sources[path]), ["a.rs#start", "b.rs#elsewhere", "c.rs#extra"]);
+});

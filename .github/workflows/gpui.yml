@@ -84,6 +84,7 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: .github
       - id: vouch
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
@@ -201,6 +202,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout: &gpui-sources |
+            .github
+            apps/browser
+            assets
+            crates
+            engine/ardiacore
+            engine/chromium/src/chrome/browser/ardia
+            extras
+            packages/ardiacore
+            packages/core
+            packages/core-rs
+            packages/import
+            packages/sync
+            scripts
+            third_party
       - run: python3 -IB scripts/ci/gpui-tests.test.py
 
   lint:
@@ -338,6 +355,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout: *gpui-sources
       - uses: ./.github/actions/tune-runner
         with:
           eatmydata: "true"
@@ -419,21 +438,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          sparse-checkout: |
-            .github
-            apps/browser
-            assets
-            crates
-            engine/ardiacore
-            engine/chromium/src/chrome/browser/ardia
-            extras
-            packages/ardiacore
-            packages/core
-            packages/core-rs
-            packages/import
-            packages/sync
-            scripts
-            third_party
+          filter: blob:none
+          sparse-checkout: *gpui-sources
       - id: apt-meta
         run: |
           packages="xvfb xauth libxcb1 libxcb-xkb1 libx11-6 libx11-xcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libfontconfig1 libfreetype6 libvulkan1 mesa-vulkan-drivers libasound2t64 libssl3t64 dbus dbus-x11 gnome-keyring zstd"
@@ -452,15 +458,28 @@ jobs:
           restore-keys: |
             apt-v1-ubuntu-24.04-x86_64-gpui-runtime-${{ steps.apt-meta.outputs.hash }}-
             apt-v1-ubuntu-24.04-x86_64-gpui-runtime-
+      - uses: ./.github/actions/tune-runner
+        with:
+          eatmydata: "true"
       - name: Start Linux runtime packages
         env:
           PACKAGES: ${{ steps.apt-meta.outputs.packages }}
         run: |
           set -euo pipefail
+          echo "LD_PRELOAD=" >> "$GITHUB_ENV"
           log="$RUNNER_TEMP/apt-runtime.log"
           status="$RUNNER_TEMP/apt-runtime.status"
           runner="$RUNNER_TEMP/apt-runtime.sh"
           rm -f "$log" "$status" "$status.part"
+          if [[ ${LD_PRELOAD:-} == *libeatmydata* ]]; then
+            bin=$(mktemp -d "$RUNNER_TEMP/apt-bin.XXXXXX")
+            cat >"$bin/sudo" <<'EOF'
+          #!/bin/bash
+          exec /usr/bin/sudo LD_PRELOAD="${LD_PRELOAD%%:*}" "$@"
+          EOF
+            chmod +x "$bin/sudo"
+            export PATH="$bin:$PATH"
+          fi
           cat >"$runner" <<'EOF'
           rc=0
           read -ra pkgs <<<"$PACKAGES"
@@ -562,6 +581,7 @@ jobs:
         if: needs.plan.outputs.run_linux_portable == 'true'
         with:
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: scripts/ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: needs.plan.outputs.run_linux_portable == 'true'
@@ -586,7 +606,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_TEST_OPT_LEVEL: "0"
       CARGO_PROFILE_TEST_CODEGEN_UNITS: "128"
-      GPUI_TEST_EXTRA_CONFIG: profile.test.package.ardia-ui.opt-level=1
       GPUI_CRATES: ${{ needs.plan.outputs.macos_crates_csv }}
     steps:
       - name: Parallel checkout
@@ -595,21 +614,7 @@ jobs:
         with:
           persist-credentials: false
           filter: blob:none
-          sparse-checkout: |
-            .github
-            apps/browser
-            assets
-            crates
-            engine/ardiacore
-            engine/chromium/src/chrome/browser/ardia
-            extras
-            packages/ardiacore
-            packages/core
-            packages/core-rs
-            packages/import
-            packages/sync
-            scripts
-            third_party
+          sparse-checkout: *gpui-sources
       - uses: ./.github/actions/tune-runner
       - id: brew-meta
         if: needs.plan.outputs.macos_attached == 'true'
@@ -709,21 +714,7 @@ jobs:
         with:
           persist-credentials: false
           filter: blob:none
-          sparse-checkout: |
-            .github
-            apps/browser
-            assets
-            crates
-            engine/ardiacore
-            engine/chromium/src/chrome/browser/ardia
-            extras
-            packages/ardiacore
-            packages/core
-            packages/core-rs
-            packages/import
-            packages/sync
-            scripts
-            third_party
+          sparse-checkout: *gpui-sources
       - uses: ./.github/actions/tune-runner
       - id: env
         uses: ./.github/actions/rust-env
@@ -818,6 +809,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout: *gpui-sources
       - uses: ./.github/actions/tune-runner
         with:
           eatmydata: "true"
@@ -999,21 +992,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-          sparse-checkout: |
-            .github
-            apps/browser
-            assets
-            crates
-            engine/ardiacore
-            engine/chromium/src/chrome/browser/ardia
-            extras
-            packages/ardiacore
-            packages/core
-            packages/core-rs
-            packages/import
-            packages/sync
-            scripts
-            third_party
+          filter: blob:none
+          sparse-checkout: *gpui-sources
       - uses: ./.github/actions/tune-runner
       - id: env
         uses: ./.github/actions/rust-env
@@ -1098,21 +1078,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-          sparse-checkout: |
-            .github
-            apps/browser
-            assets
-            crates
-            engine/ardiacore
-            engine/chromium/src/chrome/browser/ardia
-            extras
-            packages/ardiacore
-            packages/core
-            packages/core-rs
-            packages/import
-            packages/sync
-            scripts
-            third_party
+          filter: blob:none
+          sparse-checkout: *gpui-sources
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: gpui-windows-tests
@@ -1181,6 +1148,7 @@ jobs:
         if: needs.plan.outputs.windows_tests != 'none'
         with:
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: scripts/ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: needs.plan.outputs.windows_tests != 'none'
@@ -1242,6 +1210,7 @@ jobs:
         if: needs.plan.outputs.run_macos == 'true'
         with:
           persist-credentials: false
+          filter: blob:none
           sparse-checkout: scripts/ci
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: needs.plan.outputs.run_macos == 'true'

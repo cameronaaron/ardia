@@ -19,6 +19,7 @@ pub use platform::{deliver_through_appkit, post_native_scrolls};
 pub const TEST_INPUT_ENV: &str = "ARDIA_TEST_INPUT";
 pub const MAX_STEPS: usize = 256;
 
+pub const IMPORT_WINDOW: &str = "import";
 pub const SETTINGS_WINDOW: &str = "settings";
 pub const ONBOARDING_WINDOW: &str = "onboarding";
 pub const RECORDING_PILL_WINDOW: &str = "recording-pill";
@@ -116,8 +117,16 @@ pub struct NativeScroll {
     pub y: f32,
     pub dx: f32,
     pub dy: f32,
+    pub modifiers: Modifiers,
     pub phase: gpui::ScrollPhase,
     pub momentum: gpui::ScrollPhase,
+}
+
+pub(crate) fn needs_appkit_sequence(steps: &[Step]) -> bool {
+    steps.iter().any(Step::goes_through_appkit_text_input)
+        || (cfg!(target_os = "macos")
+            && steps.iter().any(|s| s.native().is_some())
+            && steps.iter().any(|s| s.native().is_none()))
 }
 
 impl Step {
@@ -205,6 +214,7 @@ impl Step {
             Step::NativeScroll(scroll) => PlatformInput::Scroll(ScrollEvent {
                 position: point(px(scroll.x), px(scroll.y)),
                 delta: ScrollDelta::Pixels(point(px(scroll.dx), px(scroll.dy))),
+                modifiers: scroll.modifiers,
                 gesture_phase: scroll.phase,
                 momentum_phase: scroll.momentum,
                 ..ScrollEvent::default()
@@ -296,10 +306,29 @@ mod tests {
         assert!(matches!(pressed[..], [Step::Down { clicks: 2, .. }]));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_scrolls_only_queue_when_no_other_input_needs_to_follow_them() {
+        let steps = parse(&json!({ "actions": [
+            { "type": "scroll", "native": true, "x": 3, "y": 4, "dy": -20 },
+            { "type": "click", "x": 3, "y": 4 },
+            { "type": "scroll", "native": true, "x": 3, "y": 4, "dy": 20 }
+        ]}))
+        .unwrap();
+        assert!(needs_appkit_sequence(&steps));
+        assert!(needs_appkit_sequence(&steps[..4]));
+        assert!(needs_appkit_sequence(&steps[1..]));
+        assert!(!needs_appkit_sequence(&steps[1..4]));
+        assert!(!needs_appkit_sequence(&[
+            steps[0].clone(),
+            steps[4].clone()
+        ]));
+    }
+
     #[test]
     fn a_native_scroll_keeps_its_gesture_and_momentum_phases() {
         let steps = parse(&json!({ "actions": [
-            { "type": "scroll", "native": true, "x": 3, "y": 4, "dx": 12, "phase": "began" },
+            { "type": "scroll", "native": true, "x": 3, "y": 4, "dx": 12, "phase": "began", "mods": "cmd" },
             { "type": "scroll", "native": true, "x": 3, "y": 4, "dx": 5, "momentum": "changed" },
             { "type": "scroll", "x": 3, "y": 4, "dx": 5, "phase": "mayBegin" }
         ]}))
@@ -311,6 +340,7 @@ mod tests {
                 y: 4.0,
                 dx: 12.0,
                 dy: 0.0,
+                modifiers: Modifiers::command(),
                 phase: gpui::ScrollPhase::Began,
                 momentum: gpui::ScrollPhase::None,
             })
