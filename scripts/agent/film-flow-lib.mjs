@@ -59,9 +59,9 @@ export const SCENARIOS = Object.freeze({
     },
     actions: [
       { type: "wait", ms: 350, label: "settle-open" },
-      { type: "rpc", method: "input", params: { actions: [{ type: "key", key: "cmd-s" }] }, label: "collapse-sidebar" },
+      { type: "rpc", method: "input", params: { actions: [{ type: "key", key: "cmd-s" }] }, label: "collapse-sidebar", motionMs: 150 },
       { type: "wait", ms: 500, label: "settle-collapsed" },
-      { type: "rpc", method: "input", params: { actions: [{ type: "key", key: "cmd-s" }] }, label: "expand-sidebar" },
+      { type: "rpc", method: "input", params: { actions: [{ type: "key", key: "cmd-s" }] }, label: "expand-sidebar", motionMs: 150 },
       { type: "wait", ms: 500, label: "settle-expanded" },
     ],
     keyframes: [
@@ -519,6 +519,51 @@ export function parseLastFrameTimestampMs(framesText) {
     if (match) return Number(match[1]);
   }
   return null;
+}
+
+function probeFrameTimes(videoPath) {
+  const result = spawnSync("ffprobe", [
+    "-v", "error", "-threads", "1", "-select_streams", "v:0",
+    "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", videoPath,
+  ], { encoding: "utf8", timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+  if (result.status !== 0) throw new Error(`ffprobe failed for ${videoPath}: ${result.error?.message ?? result.stderr?.trim() ?? result.signal}`);
+  const { frames = [] } = JSON.parse(result.stdout);
+  const timestamps = frames.map((frame) => Number(frame.best_effort_timestamp_time)).filter(Number.isFinite);
+  return timestamps.map((time) => time - timestamps[0]);
+}
+
+export function assertMotionCoverage(videoPath, intervals, { fps = DEFAULT_FPS, probe = probeFrameTimes } = {}) {
+  if (!Array.isArray(intervals)) throw new Error("expected motion intervals");
+  if (!intervals.length) return [];
+  if (!Number.isFinite(fps) || fps <= 0) throw new Error("expected positive motion fps");
+  function check(source, times) {
+    const distinct = [...new Set(times)].sort((a, b) => a - b);
+    return intervals.map(({ startSec, endSec, label = "motion" }) => {
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec) {
+        throw new Error(`invalid motion interval for ${label}: ${startSec}–${endSec}s`);
+      }
+      const frames = distinct.filter((time) => time >= startSec && time < endSec);
+      const minimum = Math.max(2, Math.floor((endSec - startSec) * fps / 2 + 1e-6));
+      let previous = startSec;
+      let maxGapSec = 0;
+      for (const time of [...frames, endSec]) {
+        maxGapSec = Math.max(maxGapSec, time - previous);
+        previous = time;
+      }
+      if (frames.length < minimum || maxGapSec > Math.max(0.1, 3 / fps) + 1e-6) {
+        throw new Error(
+          `Sparse motion in ${source} during ${label} (${startSec.toFixed(3)}–${endSec.toFixed(3)}s): ` +
+          `${frames.length} frames (minimum ${minimum}), longest gap ${Math.round(maxGapSec * 1000)}ms. Recapture before combining.`,
+        );
+      }
+      return { label, frames: frames.length, maxGapSec };
+    });
+  }
+  const coverage = check(videoPath, probe(videoPath));
+  const log = videoPath.replace(/\.mp4$/i, ".frames.txt");
+  if (log === videoPath || !existsSync(log)) return coverage;
+  const slots = readFileSync(log, "utf8").matchAll(/^\d+(?:\.\d+)?\s+slot\s+(\d+)/gm);
+  return check(log, Array.from(slots, (match) => Number(match[1]) / DEFAULT_FPS));
 }
 
 export function computeSyncOffsets({ beforeAnchorSec = 0, afterAnchorSec = 0, leadInSec = 0 } = {}) {
@@ -1170,6 +1215,13 @@ export function defaultDeps() {
       }
     },
     pickTapVideo,
+    prefersReducedMotion: () => {
+      if (process.platform !== "darwin") return false;
+      const script = 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion';
+      const result = spawnSync("osascript", ["-l", "JavaScript", "-e", script], { encoding: "utf8", timeout: 5000 });
+      return result.status === 0 && result.stdout.trim() === "true";
+    },
+    assertMotionCoverage,
   };
 }
 
@@ -1281,6 +1333,7 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
     launchedPids = deps.listPids(copy).filter((pid) => !beforePids.has(pid));
     const saved = {};
     const captures = new Map();
+    const motions = [];
     let anchorWallMs = deps.now();
     for (let index = 0; index < actions.length; index += 1) {
       const action = actions[index];
@@ -1291,6 +1344,7 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
         if (action.capture) captures.set(action.capture, { start, end: deps.now() - anchorWallMs });
       } else if (action.type === "rpc") {
         const params = resolveActionParams(action.params ?? {}, saved);
+        if (action.motionMs) motions.push({ label: action.label, startMs: deps.now() - anchorWallMs, durationMs: action.motionMs });
         const result = await client.request(seq++, action.method, params);
         if (action.saveAs) saved[action.saveAs] = result;
       }
@@ -1302,6 +1356,13 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
     launchedPids = [];
     const videoPath = deps.pickTapVideo(side.frameTapDir, windowKind);
     const anchorSec = measureAnchorOffsetSec({ videoPath, launchMs, anchorWallMs, deps });
+    if (motions.length && !deps.prefersReducedMotion()) {
+      deps.assertMotionCoverage(videoPath, motions.map(({ label, startMs, durationMs }) => ({
+        label,
+        startSec: anchorSec + startMs / 1000,
+        endSec: anchorSec + (startMs + durationMs) / 1000,
+      })));
+    }
     return { videoPath, anchorSec, captures };
   } finally {
     if (client) {
