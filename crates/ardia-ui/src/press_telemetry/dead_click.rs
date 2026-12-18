@@ -4,13 +4,9 @@ use std::time::{Duration, Instant};
 use ardia_state::windows::WindowKind;
 use ardia_state::{BrowserStore, WindowId};
 use ardia_telemetry::Consent;
+use ardia_telemetry::perf::dead_click::{COOLDOWN, EVENT, GRACE, RETRY};
 use gpui::{ControlClick, Window};
 use serde_json::{Map, Value};
-
-const EVENT: &str = "app_suspected_dead_click";
-const GRACE: Duration = Duration::from_millis(1500);
-const RETRY: Duration = Duration::from_secs(2);
-const COOLDOWN: Duration = Duration::from_secs(30);
 
 pub(crate) const ICON_BUTTON: u16 = 1;
 pub(crate) const TAB_CLOSE: u16 = 2;

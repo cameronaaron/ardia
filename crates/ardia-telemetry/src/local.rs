@@ -8,7 +8,7 @@ use crate::store;
 pub const COUNT_EVENTS: [&str; 9] = [
     "app_fps_drop",
     "app_slow_frame",
-    "app_suspected_dead_click",
+    crate::perf::dead_click::EVENT,
     "usage_counts",
     "tab_presses",
     "perf_omnibox",
