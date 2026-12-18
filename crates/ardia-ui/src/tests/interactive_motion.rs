@@ -159,6 +159,8 @@ fn assert_swipe_frames(cx: &mut TestAppContext, native_backdrop: bool) {
     let tick = Duration::from_secs_f64(1.0 / 120.0);
     visual.simulate_mouse_move(at, None, Modifiers::none());
     visual.simulate_event(swipe_event(at, 0.0, gpui::ScrollPhase::Began));
+    let first_raster = browser.view(cx, |view| view.backdrop().fallback_image().cloned());
+    assert_eq!(first_raster.is_some(), !native_backdrop);
     let mut last_x = f32::INFINITY;
     let mut built = Vec::new();
     let mut epochs = Vec::new();
@@ -189,14 +191,76 @@ fn assert_swipe_frames(cx: &mut TestAppContext, native_backdrop: bool) {
             "120Hz swipe native_backdrop={native_backdrop} rows rebuilt per frame: {built:?}, snapshot epochs: {epochs:?}"
         );
     }
-    if native_backdrop {
-        assert!(
-            built[3..12]
-                .iter()
-                .chain(&built[15..])
-                .all(|&rows| rows == 0),
-            "steady tracking and spring frames should reuse both pages: {built:?}, epochs: {epochs:?}"
-        );
+    assert!(
+        built[3..12]
+            .iter()
+            .chain(&built[15..])
+            .all(|&rows| rows == 0),
+        "steady tracking and spring frames should reuse both pages: {built:?}, epochs: {epochs:?}"
+    );
+    if let Some(first) = first_raster {
+        browser.update(cx, |view, window, _| {
+            assert!(window.has_image_atlas_entry(&first));
+            let latest = view.backdrop().fallback_image().expect("sliding raster");
+            assert!(first.as_bytes(0) != latest.as_bytes(0), "the tint changed");
+            assert!(window.has_image_atlas_entry(latest));
+        });
+        browser.settle_rows(cx);
+        cx.simulate_display_frame(browser.handle.into());
+        browser.update(cx, |view, window, _| {
+            assert!(!window.has_image_atlas_entry(&first));
+            let current = view.backdrop().fallback_image().expect("settled raster");
+            assert!(window.has_image_atlas_entry(current));
+        });
+    }
+}
+
+#[gpui::test]
+fn long_swipes_retire_rasters_in_batches_and_release_the_last_batch_on_exit(
+    cx: &mut TestAppContext,
+) {
+    use super::support::swipe_event;
+    use gpui::ScrollPhase;
+    use std::sync::Arc;
+
+    let _clock = SteppedClock::start();
+    for native in [false, true] {
+        let (browser, _, _) = with_work_profile(cx);
+        let mut visual = browser.visual(cx);
+        visual.set_composites_visual_effects(false);
+        let at = browser.drawn(cx, "sidebar").center();
+        let raster = |cx: &mut TestAppContext| {
+            browser.view(cx, |view| {
+                Arc::downgrade(view.backdrop().fallback_image().expect("fallback raster"))
+            })
+        };
+        let first = raster(cx);
+        visual.simulate_mouse_move(at, None, Modifiers::none());
+        visual.simulate_event(swipe_event(at, 0.0, ScrollPhase::Began));
+        let mut step = |cx: &mut TestAppContext| {
+            let tick = std::time::Duration::from_secs_f64(1.0 / 120.0);
+            crate::sidebar::motion_clock::advance(tick);
+            cx.executor().advance_clock(tick);
+            visual.simulate_event(swipe_event(at, -7.0, ScrollPhase::Changed));
+            cx.simulate_display_frame(browser.handle.into());
+            cx.run_until_parked();
+        };
+        for _ in 0..36 {
+            step(cx);
+        }
+        assert!(first.upgrade().is_none(), "the first batch was released");
+        let recent = raster(cx);
+        step(cx);
+        assert!(recent.upgrade().is_some());
+        assert!(!recent.ptr_eq(&raster(cx)), "the previous tint was retired");
+        if native {
+            visual.set_composites_visual_effects(true);
+            browser.redraw(cx);
+            cx.simulate_display_frame(browser.handle.into());
+            assert!(recent.upgrade().is_none(), "native effects took over");
+        }
+        browser.remove_window(cx);
+        assert!(recent.upgrade().is_none(), "closed mid-swipe");
     }
 }
 
