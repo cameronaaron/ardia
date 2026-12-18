@@ -170,6 +170,7 @@ struct Demand {
     site: Option<&'static std::panic::Location<'static>>,
     activity: FrameActivity,
     continuous: bool,
+    generation: u32,
     budget_us: u64,
     work_us: u64,
     period: u64,
@@ -250,12 +251,12 @@ pub(super) fn reset() {
 }
 
 pub(crate) fn report_fps(enabled: bool) {
-    REPORTING.store(enabled, Ordering::Release);
     let mut queue = EVENTS.lock();
     queue.clear();
     if enabled {
         queue.reserve(CAPACITY);
     }
+    REPORTING.store(enabled, Ordering::Release);
 }
 
 pub(crate) fn take_fps_events(since_ns: u64) -> Vec<(&'static str, Map<String, Value>)> {
@@ -275,10 +276,19 @@ pub(crate) fn take_fps_events(since_ns: u64) -> Vec<(&'static str, Map<String, V
         .collect()
 }
 
+struct EarlyDisplay {
+    id: usize,
+    at: Duration,
+    received: Instant,
+    period: u64,
+}
+
 #[derive(Default)]
 struct Stream {
     demand: Option<(Demand, u64)>,
+    generation: u32,
     pending: [Option<(usize, Demand)>; IN_FLIGHT],
+    early: Option<EarlyDisplay>,
     len: usize,
     metal: bool,
     last_at: Duration,
@@ -334,6 +344,7 @@ impl Stream {
         let gap_us = (at - last).as_micros() as u64;
         if previous.budget_us != frame.budget_us
             || previous.period != frame.period
+            || previous.generation != frame.generation
             || (!previous.continuous
                 && (previous.activity != frame.activity
                     || !matches!(
@@ -416,9 +427,18 @@ impl FrameCadence {
             next.unwrap_or(FrameActivity::Redraw),
             next.is_some(),
             None,
-            start..start + work,
+            (start..start + work, work),
             drawable,
         );
+    }
+
+    pub fn end_demand(&self) {
+        if let Some(mut stream) = self.try_stream() {
+            stream.early = None;
+            if stream.demand.take().is_some() {
+                stream.generation = stream.generation.wrapping_add(1);
+            }
+        }
     }
 
     pub fn submit_frame(
@@ -427,7 +447,7 @@ impl FrameCadence {
         activity: FrameActivity,
         continuous: bool,
         site: Option<&'static std::panic::Location<'static>>,
-        work: std::ops::Range<Instant>,
+        (work, active): (std::ops::Range<Instant>, Duration),
         drawable: Option<usize>,
     ) {
         let Some(mut stream) = self.try_stream() else {
@@ -457,8 +477,9 @@ impl FrameCadence {
             budget_us,
             activity,
             continuous,
+            generation: stream.generation,
             site,
-            work_us: work.end.duration_since(work.start).as_micros() as u64,
+            work_us: active.as_micros() as u64,
             period,
             at_ns,
         };
@@ -478,6 +499,15 @@ impl FrameCadence {
         stream.demand = Some((demand, stamp));
         if let Some(id) = drawable {
             stream.queue(id, demand);
+            if let Some(early) = stream.early.take() {
+                let frame =
+                    if early.id == id && early.period == period && work.start <= early.received {
+                        stream.take(id)
+                    } else {
+                        None
+                    };
+                self.observe(&mut stream, early.at, frame);
+            }
         } else {
             self.observe(&mut stream, Duration::from_nanos(stamp), Some(demand));
         }
@@ -485,11 +515,25 @@ impl FrameCadence {
 
     pub fn displayed(&self, id: usize, at: Duration) {
         if let Some(mut stream) = self.try_stream()
-            && stream.metal
+            && (stream.metal || stream.demand.is_none())
             && at > stream.last_at
+            && stream.early.as_ref().is_none_or(|early| early.at != at)
         {
+            stream.metal = true;
+            if let Some(early) = stream.early.take_if(|early| early.at < at) {
+                self.observe(&mut stream, early.at, None);
+            }
             let frame = stream.take(id);
-            self.observe(&mut stream, at, frame);
+            if frame.is_some() || stream.early.is_some() {
+                self.observe(&mut stream, at, frame);
+            } else {
+                stream.early = Some(EarlyDisplay {
+                    id,
+                    at,
+                    received: super::clock_now(),
+                    period: current_period(),
+                });
+            }
         }
     }
 
@@ -528,8 +572,11 @@ impl FrameCadence {
         gap_us: u64,
         missed: u64,
     ) {
-        if REPORTING.load(Ordering::Acquire)
-            && let Some(mut events) = EVENTS.try_lock()
+        if !REPORTING.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(mut events) = EVENTS.try_lock()
+            && REPORTING.load(Ordering::Relaxed)
             && events.len() < CAPACITY
         {
             let wake = events.is_empty();
@@ -563,10 +610,12 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         record::reset_for_tests();
+        *EVENTS.lock() = VecDeque::new();
         let clock = record::freeze_clock(1_000_000);
         let mut reporter = Telemetry::new(clock.now());
         let mut tick = |epoch| reporter.tick(epoch, clock.now(), TELEMETRY_INTERVAL);
         assert!(tick(Some("a")).is_empty());
+        assert!(EVENTS.lock().capacity() >= CAPACITY);
         let cadence = FrameCadence::new(FrameSlot::Main);
         let submit = |n| {
             cadence.submit(
@@ -661,6 +710,94 @@ mod tests {
     }
 
     #[test]
+    fn displayed_before_submission_pairs_once_with_its_own_work() {
+        let _guard = crate::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
+        let clock = record::freeze_clock(1_000_000);
+        let mut reporter = Telemetry::new(clock.now());
+        let mut tick = || reporter.tick(Some("a"), clock.now(), TELEMETRY_INTERVAL);
+        assert!(tick().is_empty());
+        let cadence = FrameCadence::new(FrameSlot::Main);
+        let budget = Duration::from_millis(10);
+        let delayed = |id, activity, at, work| {
+            let start = clock.now();
+            let active = Duration::from_millis(work);
+            let end = clock.advance(budget + active);
+            cadence.displayed(id, budget * at);
+            clock.advance(budget);
+            cadence.submit_frame(
+                Some(budget),
+                activity,
+                true,
+                None,
+                (start..end, active),
+                Some(id),
+            );
+        };
+        delayed(1, FrameActivity::ProfileSwipe, 1, 1);
+        delayed(2, FrameActivity::TabDrag, 3, 2);
+        cadence.displayed(2, budget * 3);
+        let events = tick();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1["activity"], "profile_swipe");
+        assert_eq!(events[0].1["work_us"], 2_000);
+        assert_eq!(events[0].1["fps_source"], "displayed");
+        cadence.submit(
+            Some(budget),
+            Some(FrameActivity::Scroll),
+            Duration::ZERO,
+            Some(3),
+        );
+        cadence.displayed(3, budget * 4);
+        let window = fps_totals()[FrameSlot::Main as usize];
+        assert_eq!((window.total.intervals, window.total.missed), (2, 1));
+        assert_eq!(
+            window.activity[FrameActivity::TabDrag as usize].intervals,
+            1
+        );
+    }
+
+    #[test]
+    fn early_display_never_matches_a_later_frame_or_consent_period() {
+        let _guard = crate::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
+        let clock = record::freeze_clock(1_000_000);
+        let mut reporter = Telemetry::new(clock.now());
+        let mut tick = |epoch| reporter.tick(Some(epoch), clock.now(), TELEMETRY_INTERVAL);
+        assert!(tick("a").is_empty());
+        let cadence = FrameCadence::new(FrameSlot::Main);
+        let budget = Duration::from_millis(10);
+        let submit = |id| {
+            cadence.submit(
+                Some(budget),
+                Some(FrameActivity::Scroll),
+                Duration::ZERO,
+                Some(id),
+            )
+        };
+        cadence.displayed(0, budget);
+        clock.advance(budget);
+        submit(0);
+        submit(1);
+        cadence.displayed(1, budget * 3);
+        assert!(tick("a").is_empty());
+        cadence.displayed(2, budget * 4);
+        assert!(tick("b").is_empty());
+        submit(2);
+        submit(3);
+        cadence.displayed(3, budget * 6);
+        assert!(tick("b").is_empty());
+        submit(4);
+        cadence.displayed(4, budget * 7);
+        let row = fps_totals()[FrameSlot::Main as usize].total;
+        assert_eq!((row.intervals, row.missed), (1, 0));
+    }
+
+    #[test]
     fn lost_measurements_never_invent_display_stalls() {
         let _guard = crate::tests::GLOBALS
             .lock()
@@ -724,12 +861,13 @@ mod tests {
         let cadence = FrameCadence::new(FrameSlot::Main);
         let emit = |activity, us| {
             let start = clock.now();
+            let work = Duration::from_micros(us);
             cadence.submit_frame(
                 Some(Duration::from_nanos(8_333_333)),
                 activity,
                 false,
                 Some(std::panic::Location::caller()),
-                start..clock.advance(Duration::from_micros(us)),
+                (start..clock.advance(work), work),
                 None,
             );
         };
@@ -769,12 +907,13 @@ mod tests {
         let mut reporter = Telemetry::new(clock.now());
         let mut tick = |epoch| reporter.tick(Some(epoch), clock.now(), TELEMETRY_INTERVAL);
         let submit = |start, drawable, continuous| {
+            let work = Duration::from_millis(15);
             cadence.submit_frame(
                 Some(Duration::from_millis(10)),
                 FrameActivity::Keyboard,
                 continuous,
                 None,
-                start..clock.advance(Duration::from_millis(15)),
+                (start..clock.advance(work), work),
                 drawable,
             )
         };
@@ -798,6 +937,60 @@ mod tests {
     }
 
     #[test]
+    fn ending_demand_preserves_in_flight_gaps_and_excludes_idle_time() {
+        let _guard = crate::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for metal in [false, true] {
+            record::reset_for_tests();
+            let clock = record::freeze_clock(1_000_000);
+            let mut reporter = Telemetry::new(clock.now());
+            let mut tick = || reporter.tick(Some("a"), clock.now(), TELEMETRY_INTERVAL);
+            assert!(tick().is_empty());
+            let cadence = FrameCadence::new(FrameSlot::Main);
+            let budget = Duration::from_millis(10);
+            let animate = |id| {
+                cadence.submit(
+                    Some(budget),
+                    Some(FrameActivity::Animation),
+                    Duration::ZERO,
+                    metal.then_some(id),
+                )
+            };
+            animate(1);
+            clock.advance(budget * 2);
+            animate(2);
+            cadence.end_demand();
+            clock.advance(Duration::from_millis(300));
+            let work = Duration::from_millis(15);
+            cadence.submit_frame(
+                Some(budget),
+                FrameActivity::Keyboard,
+                false,
+                None,
+                (clock.now()..clock.advance(work), work),
+                metal.then_some(3),
+            );
+            if metal {
+                cadence.displayed(1, budget);
+                cadence.displayed(2, budget * 3);
+                cadence.displayed(3, Duration::from_millis(345));
+            }
+            let events = tick();
+            assert_eq!(events.len(), 2, "metal={metal}");
+            let slow = events
+                .iter()
+                .find(|(name, _)| *name == crate::report::SLOW_FRAME_EVENT)
+                .unwrap();
+            assert_eq!(slow.1["activity"], "keyboard");
+            let gap = events.iter().find(|(name, _)| *name == FPS_EVENT).unwrap();
+            assert_eq!(gap.1["frame_gap_us"], 20_000);
+            let row = fps_totals()[FrameSlot::Main as usize].total;
+            assert_eq!((row.intervals, row.missed), (1, 1));
+        }
+    }
+
+    #[test]
     fn an_expired_animation_cannot_hide_a_later_slow_redraw() {
         let _guard = crate::tests::GLOBALS
             .lock()
@@ -818,12 +1011,13 @@ mod tests {
             )
         };
         let redraw = || {
+            let work = Duration::from_millis(15);
             cadence.submit_frame(
                 Some(budget),
                 FrameActivity::Keyboard,
                 false,
                 None,
-                clock.now()..clock.advance(Duration::from_millis(15)),
+                (clock.now()..clock.advance(work), work),
                 None,
             )
         };

@@ -1141,6 +1141,7 @@ mod overhead {
     #[ignore = "@mantrakp04 until 2027-02-28: opt-in timing measurement, cargo test --release -p ardia-profile -- --ignored --nocapture, #4901"]
     fn per_frame_and_per_span_cost() {
         let _guard = tests::GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        record::reset_for_tests();
         mark_main_thread();
         const ROUNDS: u32 = 2_000_000;
         let clock_ns = bench(ROUNDS, |_| {
@@ -1166,24 +1167,43 @@ mod overhead {
             };
             windows[std::hint::black_box(n as usize % 3)].presented(&frame);
         });
+        const MISS_EVERY: u32 = 60;
+        const BATCH_MISSES: u32 = 32;
+        const BATCH_FRAMES: u32 = BATCH_MISSES * MISS_EVERY;
+        const BATCHES: u32 = ROUNDS / BATCH_FRAMES;
         for enabled in [false, true, true, false] {
             record::report_fps(enabled);
+            let expected_events = if enabled { BATCH_MISSES as usize } else { 0 };
             let cadence = FrameCadence::new(FrameSlot::Main);
+            let totals = || record::fps_totals()[FrameSlot::Main as usize];
+            let before = totals();
             let tick = Duration::from_nanos(8_333_333);
             let mut at = Duration::ZERO;
-            let cost = bench(ROUNDS, |i| {
-                if std::hint::black_box(enabled) {
+            let mut cost = 0.0;
+            for _ in 0..BATCHES {
+                cost += bench(BATCH_FRAMES, |i| {
                     cadence.submit(
                         Some(tick),
                         Some(FrameActivity::ProfileSwipe),
                         Duration::from_millis(2),
                         Some(i as usize),
                     );
-                    at += tick * if i % 60 == 0 { 2 } else { 1 };
+                    let miss = (i + 1).is_multiple_of(MISS_EVERY);
+                    at += tick * if miss { 2 } else { 1 };
                     cadence.displayed(i as usize, at);
-                }
-            });
-            println!("cadence enabled={enabled} submit+display {cost:.1} ns/frame");
+                });
+                assert_eq!(wait_report_wake(Some(Duration::ZERO)), enabled);
+                assert_eq!(record::take_fps_events(0).len(), expected_events);
+            }
+            let mut fields = Map::new();
+            totals().write(&before, &mut fields, "");
+            assert_eq!(fields["fps_intervals"], BATCH_FRAMES * BATCHES - 1);
+            assert_eq!(fields["missed_refreshes"], BATCH_MISSES * BATCHES);
+            assert_eq!(fields["fps_source"], "displayed");
+            let cost = cost / f64::from(BATCHES);
+            println!(
+                "cadence reporting={enabled} submit+display {cost:.1} ns/frame, one missed refresh every {MISS_EVERY} frames, queue drains excluded"
+            );
         }
         let event_time = Instant::now();
         let input_ns = bench(ROUNDS, |n| {

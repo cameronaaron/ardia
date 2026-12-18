@@ -45,6 +45,44 @@ test("a missing directory is never created and an incomplete first event waits f
   assert.equal(readFileSync(file, "utf8"), line);
 });
 
+test("the initial scan delivers events written after startup without replaying them on retention", (t) => {
+  const { dir, file, lines } = fixture(t);
+  mkdirSync(dir);
+  const history = record(start - 1) + record(start);
+  const fresh = record(start + 1, { activity: "tab_drag" });
+  writeFileSync(file, history);
+  let ticks = 0;
+  const scan = localReader(dir, (line) => lines.push(line), () => {
+    if (++ticks === 1) return start;
+    if (ticks === 2) appendFileSync(file, fresh);
+    return start + 1;
+  });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^23:59:59\.001Z  tab_drag/);
+  writeFileSync(file + ".tmp", history + fresh + record(start + 1, { activity: "scroll" }));
+  renameSync(file + ".tmp", file);
+  scan();
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /^23:59:59\.001Z  scroll/);
+  assert.doesNotMatch(lines.join(" "), /secret|private|https/);
+});
+
+test("a trailing partial record at startup is read once after its newline arrives", (t) => {
+  const { dir, file, reader, lines } = fixture(t);
+  mkdirSync(dir);
+  const pending = record(start, { activity: "gesture" });
+  writeFileSync(file, record(start) + pending.slice(0, -10));
+  const scan = reader();
+  appendFileSync(file, pending.slice(-10, -1));
+  scan();
+  assert.deepEqual(lines, []);
+  appendFileSync(file, "\n");
+  scan();
+  scan();
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^23:59:59\.000Z  gesture/);
+});
+
 test("local reads skip history, malformed rows and arbitrary context while keeping same-time drops", (t) => {
   const { dir, file, reader, lines } = fixture(t);
   mkdirSync(dir);

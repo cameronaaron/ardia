@@ -503,17 +503,20 @@ pub struct WindowFrameActivity {
     pub timing: Option<WindowFrameTiming>,
     pub started_at: Instant,
     pub submitted_at: Instant,
+    pub work: Duration,
     pub minimum_interval: Option<Duration>,
     pub origin: Option<&'static std::panic::Location<'static>>,
 }
 
-type FramePresentedObserver = Box<dyn FnMut(&WindowFrameActivity, &mut Window, &mut App) -> bool>;
+type FramePresentedObserver =
+    Box<dyn FnMut(Option<&WindowFrameActivity>, &mut Window, &mut App) -> bool>;
 
 type InputLatencyObserver = Box<dyn FnMut(&InputLatencySample, &mut Window, &mut App) -> bool>;
 
 #[derive(Clone, Copy)]
 struct DrawnFrame {
     origin: Option<&'static std::panic::Location<'static>>,
+    started_at: Instant,
     draw_start: Instant,
     layout_start: Instant,
     phases: DrawPhases,
@@ -3523,6 +3526,7 @@ impl Window {
                         .log_err();
                 }
 
+                let mut reported = false;
                 let should_draw = invalidator.is_dirty() || force_render;
                 let present_due = request_frame_options.require_presentation
                     || needs_present.get()
@@ -3546,12 +3550,13 @@ impl Window {
                                 let arena_clear_needed = window.draw(cx);
                                 if let Some(frame) = &mut window.unpresented_frame {
                                     frame.origin = origin;
+                                    frame.started_at = now;
                                 }
                                 window.advance_scene_animations(cx);
                                 let submitted = window.present();
                                 arena_clear_needed.clear(cx);
                                 if submitted {
-                                    window.report_presented_frame(
+                                    reported = window.report_presented_frame(
                                         request_frame_options.target_presented_at,
                                         now..Instant::now(),
                                         min_frame_interval,
@@ -3572,7 +3577,7 @@ impl Window {
                         .update(&mut cx, |_, window, cx| {
                             window.advance_scene_animations(cx);
                             if window.present() {
-                                window.report_presented_frame(
+                                reported = window.report_presented_frame(
                                     request_frame_options.target_presented_at,
                                     now..Instant::now(),
                                     min_frame_interval,
@@ -3587,13 +3592,11 @@ impl Window {
                 }
 
                 handle
-                    .update(&mut cx, |_, window, _| {
-                        if window.invalidator.is_dirty()
-                            || window.needs_present.get()
-                            || !window.next_frame_callbacks.borrow().is_empty()
-                            || window.scene_animation_interval.get().is_some()
-                        {
+                    .update(&mut cx, |_, window, cx| {
+                        if window.wants_frame() {
                             window.platform_window.schedule_frame();
+                        } else if has_next_frame_callbacks && !reported {
+                            window.notify_frame_activity(None, cx);
                         }
                     })
                     .with_context(|| {
@@ -4213,7 +4216,7 @@ impl Window {
         mut callback: impl FnMut(&WindowFrameTiming, &mut Window, &mut App) + 'static,
     ) -> Subscription {
         self.on_frame_activity(move |activity, window, cx| {
-            if let Some(timing) = &activity.timing {
+            if let Some(timing) = activity.and_then(|event| event.timing.as_ref()) {
                 callback(timing, window, cx);
             }
         })
@@ -4222,7 +4225,7 @@ impl Window {
     #[allow(missing_docs)]
     pub fn on_frame_activity(
         &self,
-        mut callback: impl FnMut(&WindowFrameActivity, &mut Window, &mut App) + 'static,
+        mut callback: impl FnMut(Option<&WindowFrameActivity>, &mut Window, &mut App) + 'static,
     ) -> Subscription {
         self.frame_presented_observers
             .insert(Box::new(move |activity, window, cx| {
@@ -4284,12 +4287,12 @@ impl Window {
         work: Range<Instant>,
         minimum_interval: Option<Duration>,
         cx: &mut App,
-    ) {
+    ) -> bool {
         let frame = self.unpresented_frame.take();
         if self.frame_presented_observers.is_empty()
             || (frame.is_none() && self.scene_animation_interval.get().is_none())
         {
-            return;
+            return false;
         }
         let timing = frame.map(|frame| WindowFrameTiming {
             draw_start: frame.draw_start,
@@ -4299,16 +4302,29 @@ impl Window {
             submitted_at: work.end,
             target_presented_at,
         });
+        let started_at = frame.map_or(work.start, |frame| frame.started_at);
+        let idle = frame.map_or(Duration::ZERO, |frame| {
+            work.start.saturating_duration_since(frame.draw_end)
+        });
         let activity = WindowFrameActivity {
             timing,
-            started_at: frame.map_or(work.start, |frame| frame.draw_start),
+            started_at,
             submitted_at: work.end,
+            work: work
+                .end
+                .saturating_duration_since(started_at)
+                .saturating_sub(idle),
             origin: frame.and_then(|frame| frame.origin),
             minimum_interval,
         };
+        self.notify_frame_activity(Some(&activity), cx);
+        true
+    }
+
+    fn notify_frame_activity(&mut self, activity: Option<&WindowFrameActivity>, cx: &mut App) {
         self.frame_presented_observers
             .clone()
-            .retain(|callback| callback(&activity, self, cx));
+            .retain(|callback| callback(activity, self, cx));
     }
 
     /// Registers a callback to be invoked when the window appearance changes.
@@ -6411,6 +6427,7 @@ impl Window {
                 .unwrap_or((draw_start, DrawPhases::default()));
             self.unpresented_frame = Some(DrawnFrame {
                 origin: None,
+                started_at: draw_start,
                 draw_start,
                 layout_start,
                 phases,
@@ -6476,6 +6493,7 @@ impl Window {
         if !self.needs_present.get() {
             return;
         }
+        let started_at = Instant::now();
         if !self
             .platform_window
             .draw_first_frame(&self.rendered_frame.scene)
@@ -6485,7 +6503,7 @@ impl Window {
         self.needs_present.set(false);
         let submitted_at = Instant::now();
         self.defer(cx, move |window, cx| {
-            window.report_presented_frame(None, submitted_at..submitted_at, None, cx);
+            window.report_presented_frame(None, started_at..submitted_at, None, cx);
         });
     }
 
@@ -13431,13 +13449,24 @@ mod tests {
         let platform = cx.test_window(window.into());
         platform.simulate_active_status_change(false);
         let frames = Rc::new(RefCell::new(Vec::new()));
+        let ends = Rc::new(Cell::new(0));
+        let callback_at = Rc::new(Cell::new(None));
         let _subscription = window
             .update(cx, |_, window, _| {
                 let frames = frames.clone();
+                let ends = ends.clone();
+                let callback_at = callback_at.clone();
                 window.refresh();
                 window.on_frame_activity(move |event, _, _| {
+                    let Some(event) = event else {
+                        ends.set(ends.get() + 1);
+                        return;
+                    };
                     let timing = event.timing.expect("a redraw");
-                    assert_eq!(event.started_at, timing.draw_start);
+                    if let Some(at) = callback_at.take() {
+                        assert!(event.started_at <= at && at <= timing.draw_start);
+                    }
+                    assert!(event.started_at <= timing.draw_start);
                     assert_eq!(event.submitted_at, timing.submitted_at);
                     frames
                         .borrow_mut()
@@ -13455,10 +13484,19 @@ mod tests {
             require_presentation: true,
             ..Default::default()
         };
-        window
-            .update(cx, |_, window, _| window.on_next_frame(|_, _| {}))
+        let no_draw = window
+            .update(cx, |_, window, _| {
+                window.on_next_frame(|window, _| window.on_next_frame(|_, _| {}));
+                window.on_frame_presented(|_, _, _| panic!("no redraw occurred"))
+            })
             .expect("window");
         platform.simulate_frame_request(present);
+        assert_eq!(ends.get(), 0);
+        platform.simulate_frame_request(present);
+        assert_eq!(ends.get(), 1);
+        platform.simulate_frame_request(present);
+        assert_eq!(ends.get(), 1);
+        drop(no_draw);
         window
             .update(cx, |_, window, _| window.refresh())
             .expect("window");
@@ -13466,7 +13504,8 @@ mod tests {
         assert_eq!(frames.borrow()[1], (None, None));
         window
             .update(cx, |_, window, _| {
-                window.on_next_frame(|window, _| {
+                window.on_next_frame(move |window, _| {
+                    callback_at.set(Some(super::Instant::now()));
                     window.refresh();
                     window.on_next_frame(|window, _| window.refresh());
                 });
@@ -13476,7 +13515,46 @@ mod tests {
         platform.simulate_frame_request(present);
         let frames = frames.borrow();
         assert_eq!(frames.len(), 4);
+        assert_eq!(ends.get(), 1);
         assert!(frames[2].1.unwrap().line() < frames[3].1.unwrap().line());
+    }
+
+    #[gpui::test]
+    fn frame_work_includes_callbacks_and_excludes_waiting_to_present(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        window
+            .update(cx, |_, window, cx| {
+                let start = super::Instant::now();
+                let at = |ms| start + Duration::from_millis(ms);
+                let draw = super::DrawnFrame {
+                    origin: None,
+                    started_at: start,
+                    draw_start: at(40),
+                    layout_start: at(40),
+                    phases: Default::default(),
+                    draw_end: at(42),
+                };
+                let measurements = Rc::new(RefCell::new(Vec::new()));
+                let observed = measurements.clone();
+                let _subscription = window.on_frame_activity(move |event, _, _| {
+                    let event = event.expect("submitted");
+                    assert_eq!(event.started_at, start);
+                    assert_eq!(event.timing.unwrap().draw_start, draw.draw_start);
+                    observed.borrow_mut().push((event.submitted_at, event.work));
+                });
+                window.unpresented_frame = Some(draw);
+                window.report_presented_frame(None, start..at(42), None, cx);
+                window.unpresented_frame = Some(draw);
+                window.report_presented_frame(None, at(142)..at(143), None, cx);
+                assert_eq!(
+                    measurements.borrow().as_slice(),
+                    &[
+                        (at(42), Duration::from_millis(42)),
+                        (at(143), Duration::from_millis(43))
+                    ]
+                );
+            })
+            .expect("window");
     }
 
     #[gpui::test]
@@ -13492,6 +13570,7 @@ mod tests {
                 let started_at = super::Instant::now();
                 let limit = Some(Duration::from_millis(33));
                 let _activity = window.on_frame_activity(move |activity, _, _| {
+                    let activity = activity.expect("scene presentation");
                     assert!(activity.timing.is_none());
                     assert_eq!(activity.started_at, started_at);
                     assert!(activity.submitted_at >= started_at);

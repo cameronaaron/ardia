@@ -98,17 +98,17 @@ export function localReader(dir, emit, clock = Date.now) {
         const from = Math.max(offset, size - 8 * 1024 * 1024);
         const bytes = Buffer.allocUnsafe(size - from);
         const end = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, from)).lastIndexOf(10) + 1;
+        const readAt = clock();
         for (const line of bytes.toString("utf8", 0, end).split("\n")) {
-          if (initial && !line.includes(String(start))) continue;
           const record = diagnostic(line);
-          if (!record || record.at < (replay?.last ?? start) || record.at > (initial ? start : clock())) continue;
+          if (!record || record.at < (replay?.last ?? start) || record.at > readAt) continue;
           if (record.at > last) {
             seen.clear();
             last = record.at;
           }
           const key = hash("sha256", line);
           if (record.at === last && (seen.size < 2048 || seen.has(key))) seen.set(key, (seen.get(key) ?? 0) + 1);
-          if (initial) continue;
+          if (initial && record.at === start) continue;
           const retained = record.at === replay?.last && replay.seen.get(key);
           if (retained) {
             replay.seen.set(key, retained - 1);
@@ -116,7 +116,7 @@ export function localReader(dir, emit, clock = Date.now) {
           }
           emit(`${new Date(record.at).toISOString().slice(11, 23)}Z  ${record.text}`);
         }
-        files.set(name, { ino, dev, size, mtimeMs, offset: initial ? size : from + end, last, seen });
+        files.set(name, { ino, dev, size, mtimeMs, offset: from + end, last, seen });
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       } finally {

@@ -99,6 +99,12 @@ fn watch_window_with(
     window
         .on_frame_activity(move |event, window, cx| {
             let drawable = displayed.as_ref().and_then(|slot| slot.take());
+            let Some(event) = event else {
+                running = None;
+                cadence.end_demand();
+                return;
+            };
+            let work = (event.started_at..event.submitted_at, event.work);
             let measured = displayed.is_none() || drawable.is_some();
             let refresh = if measured && window.is_visible() {
                 frame_budget(window.refresh_interval(cx), event.minimum_interval)
@@ -112,7 +118,7 @@ fn watch_window_with(
                     FrameActivity::Animation,
                     true,
                     None,
-                    event.started_at..event.submitted_at,
+                    work,
                     drawable,
                 );
                 return;
@@ -146,14 +152,7 @@ fn watch_window_with(
                 })
             };
             running = continuing_input(activity, animated);
-            cadence.submit_frame(
-                refresh,
-                activity,
-                animated,
-                event.origin,
-                event.started_at..event.submitted_at,
-                drawable,
-            );
+            cadence.submit_frame(refresh, activity, animated, event.origin, work, drawable);
             if let Ok(mut frames) = frames.try_borrow_mut() {
                 frames.presented(&frame);
             }

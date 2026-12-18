@@ -1215,6 +1215,10 @@ export function defaultDeps() {
       }
     },
     pickTapVideo,
+    checkFrameProbe: () => {
+      const result = spawnSync("ffprobe", ["-version"], { encoding: "utf8", timeout: 5000 });
+      if (result.status !== 0) throw new Error(`Motion checks require ffprobe before recording: ${result.error?.message ?? result.stderr?.trim() ?? result.signal}`);
+    },
     prefersReducedMotion: () => {
       if (process.platform !== "darwin") return false;
       const script = 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion';
@@ -1310,7 +1314,31 @@ async function waitForExit(pids, timeoutMs, deps) {
   for (const pid of pids.filter((item) => deps.isAlive(item))) deps.killPid(pid, "SIGKILL");
 }
 
-async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, createdCopies, deps }) {
+function frameLogOffsets(dir) {
+  return new Map(readdirSync(dir).filter((name) => name.endsWith(".frames.txt"))
+    .map((name) => [name, statSync(join(dir, name)).size]));
+}
+
+function checkRecordedMotion(videoPath, motions, deps) {
+  const path = videoPath.replace(/\.mp4$/, ".frames.txt");
+  const frames = deps.readFile(path);
+  const name = basename(path);
+  const intervals = motions.map(({ label, startMs, durationMs, offsets }, index) => {
+    const next = motions[index + 1];
+    const rows = frames.slice(offsets.get(name) ?? 0, next ? next.offsets.get(name) ?? 0 : frames.length);
+    for (const match of rows.matchAll(/^\d+(?:\.\d+)? slot (\d+) dropped \d+(?: capture_unix_ms (\d+))?$/gm)) {
+      if (match[2] && Number(match[2]) < startMs) continue;
+      const startSec = Number(match[1]) / DEFAULT_FPS;
+      const firstCaptureAfterRequestMs = match[2] ? Number(match[2]) - startMs : null;
+      return { label, startSec, endSec: startSec + durationMs / 1000, firstCaptureAfterRequestMs };
+    }
+    throw new Error(`No captured frame for ${label} in ${path}. Recapture before combining.`);
+  });
+  deps.assertMotionCoverage(videoPath, intervals);
+  return intervals;
+}
+
+async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, createdCopies, checkMotion, deps }) {
   seedDataDir(side, deps);
   const copy = deps.prepareAppCopy(side.sourceApp, side.appCopyDir);
   createdCopies.add(copy);
@@ -1349,7 +1377,10 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
         if (action.capture) captures.set(action.capture, { start, end: deps.now() - anchorWallMs });
       } else if (action.type === "rpc") {
         const params = resolveActionParams(action.params ?? {}, saved);
-        if (action.motionMs) motions.push({ label: action.label, startMs: deps.now() - anchorWallMs, durationMs: action.motionMs });
+        if (checkMotion && action.motionMs) {
+          const offsets = frameLogOffsets(side.frameTapDir);
+          motions.push({ label: action.label, offsets, startMs: deps.now(), durationMs: action.motionMs });
+        }
         const result = await client.request(seq++, action.method, params);
         if (action.saveAs) saved[action.saveAs] = result;
       }
@@ -1360,15 +1391,10 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
     await waitForExit(launchedPids, 15_000, deps);
     launchedPids = [];
     const videoPath = deps.pickTapVideo(side.frameTapDir, windowKind);
-    const anchorSec = measureAnchorOffsetSec({ videoPath, launchMs, anchorWallMs, deps });
-    if (motions.length && !deps.prefersReducedMotion()) {
-      deps.assertMotionCoverage(videoPath, motions.map(({ label, startMs, durationMs }) => ({
-        label,
-        startSec: anchorSec + startMs / 1000,
-        endSec: anchorSec + (startMs + durationMs) / 1000,
-      })));
-    }
-    return { videoPath, anchorSec, captures };
+    const intervals = motions.length ? checkRecordedMotion(videoPath, motions, deps) : [];
+    const anchorSec = intervals.find((interval) => interval.label === syncAnchor.label)?.startSec
+      ?? measureAnchorOffsetSec({ videoPath, launchMs, anchorWallMs, deps });
+    return { videoPath, anchorSec, captures, intervals };
   } finally {
     if (client) {
       try {
@@ -1392,6 +1418,8 @@ export async function executePlan(plan, customDeps = {}) {
   const helperPath = plan.cleanup?.launchServices?.helperPath ?? plan.cleanup?.launchServices?.args?.[0] ?? LAUNCHSERVICES_HELPER;
   const plannedOutputs = collectPlanOutputPaths(plan);
   assertOutputsOutsideDir(plannedOutputs, plan.scratchRoot, "scratch run directory");
+  const checkMotion = plan.passes.some((pass) => pass.actions.some((action) => action.motionMs)) && !deps.prefersReducedMotion();
+  if (checkMotion) deps.checkFrameProbe();
 
   const createdCopies = new Set();
   const runtimeAppCopies = [];
@@ -1421,6 +1449,7 @@ export async function executePlan(plan, customDeps = {}) {
       const syncAnchor = pass.syncAnchor ?? findSyncAnchor(pass.actions);
       const beforeRun = await runSide({
         side: pass.before,
+        checkMotion,
         actions: pass.actions,
         syncAnchor,
         windowKind: plan.scenario.window,
@@ -1430,6 +1459,7 @@ export async function executePlan(plan, customDeps = {}) {
       });
       const afterRun = await runSide({
         side: pass.after,
+        checkMotion,
         actions: pass.actions,
         syncAnchor,
         windowKind: plan.scenario.window,
@@ -1459,6 +1489,7 @@ export async function executePlan(plan, customDeps = {}) {
         mode: pass.mode,
         path: pass.sideBySide.outPath,
         sync: { anchorAction: syncAnchor.label, ...sync },
+        ...(checkMotion ? { motion: { before: beforeRun.intervals, after: afterRun.intervals } } : {}),
       });
       const leadShiftSec = Math.max(0, syncAnchor.leadInSec - sync.anchorOutputSec);
       for (const kf of pass.keyframes) {
