@@ -61,6 +61,7 @@ pub enum GestureTransition {
 pub struct GesturePresenter {
     active: bool,
     last_event: f64,
+    first_present: f64,
     last_present: Option<f64>,
     last_commit: Option<f64>,
     finished_at: Option<f64>,
@@ -132,7 +133,7 @@ impl GesturePresenter {
             Some(Some(last_shown)) => shown(now).is_some_and(|next| next > last_shown),
             _ => self
                 .last_present
-                .is_none_or(|last| now - last >= refresh_interval - REFRESH_SLACK),
+                .is_none_or(|last| now >= last + refresh_interval - REFRESH_SLACK),
         }
     }
 
@@ -143,7 +144,12 @@ impl GesturePresenter {
             .and_then(|commit| self.clock.next_refresh_commit(commit, refresh_interval));
         match (next_refresh, self.last_present) {
             (Some(at), _) => at.max(now),
-            (None, Some(last)) => (last + refresh_interval).max(now),
+            (None, Some(last)) => {
+                let elapsed = last - self.first_present;
+                let slots = (elapsed / refresh_interval).round();
+                let late = (elapsed - slots * refresh_interval).clamp(0., REFRESH_SLACK);
+                (last + refresh_interval - late).max(now)
+            }
             (None, None) => now,
         }
     }
@@ -151,6 +157,9 @@ impl GesturePresenter {
     /// Records that a frame that started drawing at `started` committed at
     /// `committed`.
     pub fn presented(&mut self, started: f64, committed: f64) {
+        if self.last_present.is_none() {
+            self.first_present = started;
+        }
         self.last_present = Some(started);
         self.last_commit = Some(committed);
     }
@@ -322,6 +331,66 @@ mod tests {
         assert_eq!(presenter.next_present_at(1.004, REFRESH), 1.0 + REFRESH);
         assert!(presenter.may_present(1.0 + REFRESH - 0.0005, REFRESH));
         assert_eq!(presenter.next_present_at(1.02, REFRESH), 1.02);
+    }
+
+    #[test]
+    fn timer_jitter_does_not_accumulate_before_the_first_display_timestamp() {
+        for hz in [60., 90., 120., 144., 165., 240.] {
+            let interval = 1. / hz;
+            let mut presenter = GesturePresenter::default();
+            presenter.after_event(1., GesturePhase::Moving, true);
+            let mut start = 1.;
+            for step in 1..=240 {
+                let end = start + 0.0015;
+                presenter.presented(start, end);
+                let due = presenter.next_present_at(end, interval);
+                assert!(due >= start + interval - REFRESH_SLACK - 1e-9);
+                let jitter = [0.0001, 0.0006, 0.0003, 0.0008][step % 4];
+                start = due + jitter;
+                assert!(presenter.may_present(start, interval));
+                let expected = 1. + step as f64 * interval;
+                assert!((start - expected).abs() <= 0.00081, "{hz} Hz at {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_overrun_does_not_trigger_catch_up_frames_or_cross_gestures() {
+        let mut presenter = GesturePresenter::default();
+        presenter.after_event(1., GesturePhase::Moving, true);
+        presenter.presented(1., 1.002);
+        let late = 1. + 4. * REFRESH + 0.002;
+        presenter.presented(late, late + 0.001);
+        assert!(!presenter.may_present(late + 0.001, REFRESH));
+        assert!(presenter.next_present_at(late, REFRESH) >= late + REFRESH - REFRESH_SLACK);
+        presenter.abandon();
+        presenter.enter_for_material_motion(2.001);
+        presenter.presented(2.001, 2.003);
+        assert_eq!(presenter.next_present_at(2.003, REFRESH), 2.001 + REFRESH);
+    }
+
+    #[test]
+    fn switching_refresh_rates_preserves_the_draw_floor_until_feedback_takes_over() {
+        let mut presenter = GesturePresenter::default();
+        presenter.enter_for_material_motion(1.);
+        let mut start = 1.;
+        for hz in [60., 120., 120., 60., 120.] {
+            let interval = 1. / hz;
+            presenter.presented(start, start + 0.001);
+            let due = presenter.next_present_at(start, interval);
+            assert!((start + interval - REFRESH_SLACK..=start + interval).contains(&due));
+            assert!(presenter.may_present(due, interval));
+            start = due + 0.0006;
+        }
+        presenter.observe_display(1.103, 1.13);
+        presenter.presented(1.109, 1.110);
+        let opens = presenter.next_present_at(1.111, 0.01);
+        assert!(opens > 1.113 && opens < 1.1131);
+        let missed = opens + 0.011;
+        presenter.presented(missed, missed + 0.001);
+        assert!(!presenter.may_present(missed + 0.002, 0.01));
+        let recovered = presenter.next_present_at(missed + 0.002, 0.01);
+        assert!((recovered - opens - 0.02).abs() < 1e-9);
     }
 
     #[test]
