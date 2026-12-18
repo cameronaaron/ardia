@@ -1342,7 +1342,12 @@ mod tests {
         let speed = items("Speed");
         for terms in [
             &["missed refresh", "FPS", "submitted", "displayed"][..],
-            &["slow frame", "activity", "line number", "time"],
+            &[
+                "slow frame",
+                "activity",
+                "line number",
+                "preparing and submitting",
+            ],
             &[
                 "click",
                 "control",
@@ -1350,7 +1355,12 @@ mod tests {
                 "1.5 seconds",
                 "private windows",
             ],
-            &["once an hour", "FPS", "missed refreshes"],
+            &[
+                "once an hour",
+                "FPS",
+                "target time per frame",
+                "missed refreshes",
+            ],
         ] {
             assert!(
                 speed

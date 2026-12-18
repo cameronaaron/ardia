@@ -499,7 +499,7 @@ impl Telemetry {
             self.consent_since_ns = record::ns_at(now);
             self.baseline = Some((record::begin_period(period_totals), now));
             record::report_fps(true);
-            return Vec::new();
+            return record::take_fps_events(self.consent_since_ns);
         }
         let mut events = Vec::new();
         events.extend(record::take_fps_events(self.consent_since_ns));

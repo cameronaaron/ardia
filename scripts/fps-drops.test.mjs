@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { localReader, production } from "./fps-drops.mjs";
 
 const start = Date.UTC(2026, 11, 18, 23, 59, 59);
+const script = fileURLToPath(new URL("./fps-drops.mjs", import.meta.url));
 function record(at, props = {}) {
   return JSON.stringify({
     at, event: "app_fps_drop", uuid: "secret-id", distinct_id: "private",
@@ -28,6 +31,41 @@ function fixture(t) {
     advance: (ms) => { now += ms; },
   };
 }
+
+test("invoking the reporter directly prints help and rejects unknown options", () => {
+  const run = (arg) => spawnSync(process.execPath, [script, arg], { encoding: "utf8", timeout: 5000 });
+  const help = run("--help");
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /node scripts\/fps-drops\.mjs --prod/);
+  const bad = run("--unknown");
+  assert.equal(bad.status, 2);
+  assert.equal(bad.stderr, help.stdout);
+});
+
+test("--prod rejects insecure remote endpoints before sending a query", (t) => {
+  const { dir } = fixture(t);
+  const config = join(dir, ".config", "ardia");
+  mkdirSync(config, { recursive: true });
+  const stub = join(dir, "offline.mjs");
+  writeFileSync(stub, `globalThis.fetch = () => { console.log("request"); return Response.json({ data: [] }); };`);
+  const run = (url) => {
+    writeFileSync(join(config, "telemetry.env"), `CLICKHOUSE_URL=${url}\nCLICKHOUSE_USER=reader\nCLICKHOUSE_PASSWORD=secret\n`);
+    return spawnSync(process.execPath, ["--import", pathToFileURL(stub).href, script, "--prod"], {
+      env: { ...process.env, HOME: dir, USERPROFILE: dir }, encoding: "utf8", timeout: 5000,
+    });
+  };
+  for (const url of ["http://telemetry.invalid", "http://localhost.invalid", "ftp://localhost"]) {
+    const result = run(url);
+    assert.equal(result.stdout, "");
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stderr, /secret|reader|telemetry\.invalid/);
+  }
+  for (const url of ["https://telemetry.invalid", "http://localhost:8123", "http://127.0.0.1", "http://[::1]"]) {
+    const result = run(url);
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /^request\r?\nNo production FPS/);
+  }
+});
 
 test("a missing directory is never created and an incomplete first event waits for its newline", (t) => {
   const { dir, file, reader, lines } = fixture(t);
@@ -127,6 +165,23 @@ test("retention delivers only fresh records at the last millisecond, including i
   replace(slow() + dead() + second + second);
   assert.equal(lines.length, 5);
   assert.doesNotMatch(lines.join(" "), /secret|private|https/);
+});
+
+test("retention delivers a late earlier timestamp once even after seeing a newer one", (t) => {
+  const { dir, file, reader, lines, advance } = fixture(t);
+  const scan = reader();
+  mkdirSync(dir);
+  advance(2);
+  const newer = record(start + 2);
+  const delayed = record(start + 1, { activity: "scroll" });
+  writeFileSync(file, record(start) + newer);
+  scan();
+  for (const rows of [newer + delayed, newer + delayed, delayed + delayed]) {
+    writeFileSync(file + ".tmp", rows);
+    renameSync(file + ".tmp", file);
+    scan();
+  }
+  assert.deepEqual(lines.map((s) => s.slice(0, 13)), ["23:59:59.000Z", "23:59:59.002Z", "23:59:59.001Z", "23:59:59.001Z"]);
 });
 
 test("atomic retention, in-place truncation and a UTC rollover deliver new drops once", (t) => {

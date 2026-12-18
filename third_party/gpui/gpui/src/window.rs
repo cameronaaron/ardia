@@ -148,6 +148,8 @@ pub(crate) struct WindowInvalidatorInner {
     pub dirty_views: FxHashSet<EntityId>,
     pub update_count: usize,
     pub next_frame_requests: usize,
+    dispatch_input: Option<(&'static str, Instant)>,
+    frame_input: Option<(&'static str, Instant)>,
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
     pub platform_waker: Option<Rc<dyn Fn()>>,
@@ -181,6 +183,8 @@ impl WindowInvalidator {
                 dirty_views: FxHashSet::default(),
                 update_count: 0,
                 next_frame_requests: 0,
+                dispatch_input: None,
+                frame_input: None,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
                 platform_waker: None,
@@ -273,6 +277,17 @@ impl WindowInvalidator {
     pub fn frame_demand(&self) -> usize {
         let inner = self.inner.borrow();
         inner.update_count.wrapping_add(inner.next_frame_requests)
+    }
+
+    fn input_invalidated(&self, before: usize) -> bool {
+        if self.frame_demand() == before {
+            return false;
+        }
+        let mut inner = self.inner.borrow_mut();
+        if let Some(input) = inner.dispatch_input.take() {
+            inner.frame_input = Some(input);
+        }
+        true
     }
 
     #[cfg(feature = "profiler")]
@@ -2613,7 +2628,6 @@ pub struct Window {
     pub(crate) visibility_observers:
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     frame_presented_observers: SingleSubscriberSet<FramePresentedObserver>,
-    frame_input: Option<(&'static str, Instant)>,
     next_frame_origin: Cell<Option<&'static std::panic::Location<'static>>>,
     input_latency_observers: SingleSubscriberSet<InputLatencyObserver>,
     control_clicks: std::cell::OnceCell<Box<control_click::ControlClicks>>,
@@ -3516,6 +3530,12 @@ impl Window {
                             for callback in pending_next_frame_callbacks {
                                 callback(window, cx);
                             }
+                            if let Some(frame) = &mut window.unpresented_frame
+                                && frame.draw_start >= now
+                            {
+                                frame.origin = origin;
+                                frame.started_at = now;
+                            }
                         })
                         .with_context(|| {
                             format!(
@@ -3528,8 +3548,9 @@ impl Window {
 
                 let mut reported = false;
                 let should_draw = invalidator.is_dirty() || force_render;
+                let awaiting_present = needs_present.get();
                 let present_due = request_frame_options.require_presentation
-                    || needs_present.get()
+                    || awaiting_present
                     || scene_animation_interval.get().is_some()
                     || high_rate_input;
                 if should_draw {
@@ -3595,7 +3616,9 @@ impl Window {
                     .update(&mut cx, |_, window, cx| {
                         if window.wants_frame() {
                             window.platform_window.schedule_frame();
-                        } else if has_next_frame_callbacks && !reported {
+                        } else if !reported
+                            && (has_next_frame_callbacks || awaiting_present || should_draw)
+                        {
                             window.notify_frame_activity(None, cx);
                         }
                     })
@@ -3788,7 +3811,7 @@ impl Window {
                     let frame_demand_before = invalidator.frame_demand();
                     let interactive_input = drives_interactive_motion(&event);
                     let mut result = dispatch(event);
-                    if !result.invalidated && invalidator.frame_demand() != frame_demand_before {
+                    if !result.invalidated && invalidator.input_invalidated(frame_demand_before) {
                         result.invalidated = true;
                         if interactive_input {
                             let mut tracker = input_rate_tracker.borrow_mut();
@@ -3997,7 +4020,6 @@ impl Window {
             visibility,
             visibility_observers: SingleSubscriberSet::new(),
             frame_presented_observers: SingleSubscriberSet::new(),
-            frame_input: None,
             next_frame_origin: Cell::new(None),
             input_latency_observers: SingleSubscriberSet::new(),
             control_clicks: Default::default(),
@@ -4819,7 +4841,7 @@ impl Window {
 
     #[allow(missing_docs)]
     pub fn take_frame_input(&mut self) -> Option<(&'static str, Instant)> {
-        self.frame_input.take()
+        self.invalidator.inner.borrow_mut().frame_input.take()
     }
 
     #[allow(missing_docs)]
@@ -10248,7 +10270,7 @@ impl Window {
                 PlatformInput::MouseMove(event) if event.pressed_button.is_some() => "drag",
                 _ => event.kind_name(),
             };
-            self.frame_input = Some((kind, Instant::now()));
+            self.invalidator.inner.borrow_mut().dispatch_input = Some((kind, Instant::now()));
         }
         if matches!(event, PlatformInput::MouseDown(_)) {
             MOUSE_DOWN_SERIAL.with(|serial| serial.set(serial.get().wrapping_add(1)));
@@ -10472,7 +10494,7 @@ impl Window {
         // is the last chance for drag listeners to see the pointer leave and reset their state.
         self.promote_external_drag_to_platform(&event, cx);
 
-        let caused_invalidation = self.invalidator.frame_demand() != frame_demand_before;
+        let caused_invalidation = self.invalidator.input_invalidated(frame_demand_before);
         if caused_invalidation && interactive_input {
             let mut tracker = self.input_rate_tracker.borrow_mut();
             tracker.record_input();
@@ -13507,7 +13529,10 @@ mod tests {
                 window.on_next_frame(move |window, _| {
                     callback_at.set(Some(super::Instant::now()));
                     window.refresh();
-                    window.on_next_frame(|window, _| window.refresh());
+                    window.on_next_frame(move |window, cx| {
+                        callback_at.set(Some(super::Instant::now()));
+                        window.draw(cx).clear(cx);
+                    });
                 });
             })
             .expect("window");
@@ -13517,6 +13542,39 @@ mod tests {
         assert_eq!(frames.len(), 4);
         assert_eq!(ends.get(), 1);
         assert!(frames[2].1.unwrap().line() < frames[3].1.unwrap().line());
+    }
+
+    #[gpui::test]
+    fn frame_activity_ends_once_when_the_platform_stops_retrying(cx: &mut TestAppContext) {
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let window = cx.add_window(|_, _| EmptyView);
+        let platform = cx.test_window(window.into());
+        platform.simulate_frame_request(RequestFrameOptions::default());
+        let ends = Rc::new(Cell::new(0));
+        let _subscription = window
+            .update(cx, |_, window, _| {
+                let ends = ends.clone();
+                window.on_next_frame(|window, _| window.refresh());
+                window.on_frame_activity(move |activity, _, _| {
+                    assert!(activity.is_none());
+                    ends.set(ends.get() + 1);
+                })
+            })
+            .expect("window");
+        let present = RequestFrameOptions {
+            require_presentation: true,
+            ..Default::default()
+        };
+        platform.set_skips_draws(true);
+        platform.set_awaits_skipped_frames(true);
+        platform.simulate_frame_request(present);
+        platform.simulate_frame_request(present);
+        assert_eq!(ends.get(), 0);
+        platform.set_awaits_skipped_frames(false);
+        platform.simulate_frame_request(present);
+        assert_eq!(ends.get(), 1);
+        platform.simulate_frame_request(present);
+        assert_eq!(ends.get(), 1);
     }
 
     #[gpui::test]
@@ -14813,6 +14871,9 @@ mod tests {
             .expect("open scrolling test window");
         let mut platform_window = cx.test_window(window.into());
         platform_window.simulate_frame_request(RequestFrameOptions::default());
+        let _subscription = window
+            .update(cx, |_, window, _| window.on_frame_activity(|_, _, _| {}))
+            .expect("window");
         let result = platform_window
             .simulate_dispatch(PlatformInput::Scroll(ScrollEvent {
                 position: point(px(10.), px(10.)),
@@ -14823,8 +14884,18 @@ mod tests {
             result.invalidated,
             "the deferred refresh counts as the scroll's redraw"
         );
+        let key_up = platform_window
+            .simulate_dispatch(PlatformInput::KeyUp(crate::KeyUpEvent {
+                keystroke: Default::default(),
+            }))
+            .expect("dispatch key up");
+        assert!(!key_up.invalidated);
         let held = window
             .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.take_frame_input().map(|(kind, _)| kind),
+                    Some("scroll")
+                );
                 window.input_rate_tracker.borrow().is_interactive()
             })
             .expect("window");

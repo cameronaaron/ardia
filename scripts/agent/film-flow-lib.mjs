@@ -1314,28 +1314,27 @@ async function waitForExit(pids, timeoutMs, deps) {
   for (const pid of pids.filter((item) => deps.isAlive(item))) deps.killPid(pid, "SIGKILL");
 }
 
-function frameLogOffsets(dir) {
-  return new Map(readdirSync(dir).filter((name) => name.endsWith(".frames.txt"))
-    .map((name) => [name, statSync(join(dir, name)).size]));
-}
-
-function checkRecordedMotion(videoPath, motions, deps) {
-  const path = videoPath.replace(/\.mp4$/, ".frames.txt");
-  const frames = deps.readFile(path);
-  const name = basename(path);
-  const intervals = motions.map(({ label, startMs, durationMs, offsets }, index) => {
-    const next = motions[index + 1];
-    const rows = frames.slice(offsets.get(name) ?? 0, next ? next.offsets.get(name) ?? 0 : frames.length);
-    for (const match of rows.matchAll(/^\d+(?:\.\d+)? slot (\d+) dropped \d+(?: capture_unix_ms (\d+))?$/gm)) {
-      if (match[2] && Number(match[2]) < startMs) continue;
-      const startSec = Number(match[1]) / DEFAULT_FPS;
-      const firstCaptureAfterRequestMs = match[2] ? Number(match[2]) - startMs : null;
-      return { label, startSec, endSec: startSec + durationMs / 1000, firstCaptureAfterRequestMs };
+export function motionIntervals(frames, motions, leadInSec) {
+  const rows = Array.from(frames.matchAll(/^\d+(?:\.\d+)? slot (\d+) dropped \d+(?: capture_unix_ms (\d+))?$/gm),
+    ([, slot, stamp]) => ({ sec: Number(slot) / DEFAULT_FPS, at: Number(stamp) }));
+  const inferred = rows.every(({ at }) => !Number.isFinite(at));
+  let starts;
+  if (inferred) {
+    const slots = [...new Set(rows.map(({ sec }) => sec))];
+    starts = slots.filter((sec, i) => sec >= leadInSec && sec - slots[i - 1] > 0.1 && slots[i + 1] - sec <= 0.1);
+    if (starts.length !== motions.length) {
+      throw new Error("Ambiguous legacy motion. Record a comparison build with capture_unix_ms enabled.");
     }
-    throw new Error(`No captured frame for ${label} in ${path}. Recapture before combining.`);
+  }
+  return motions.map(({ label, startMs, durationMs }, index) => {
+    const first = rows.find(({ at }) => at >= startMs);
+    const firstCaptureAfterRequestMs = inferred ? null : first?.at - startMs;
+    if (!inferred && (!first || firstCaptureAfterRequestMs > durationMs)) {
+      throw new Error(`No captured frame within ${durationMs}ms of ${label}. Recapture before combining.`);
+    }
+    const startSec = inferred ? starts[index] : first.sec;
+    return { label, startSec, endSec: startSec + durationMs / 1000, firstCaptureAfterRequestMs, inferred };
   });
-  deps.assertMotionCoverage(videoPath, intervals);
-  return intervals;
 }
 
 async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, createdCopies, checkMotion, deps }) {
@@ -1378,8 +1377,7 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
       } else if (action.type === "rpc") {
         const params = resolveActionParams(action.params ?? {}, saved);
         if (checkMotion && action.motionMs) {
-          const offsets = frameLogOffsets(side.frameTapDir);
-          motions.push({ label: action.label, offsets, startMs: deps.now(), durationMs: action.motionMs });
+          motions.push({ label: action.label, startMs: deps.now(), durationMs: action.motionMs });
         }
         const result = await client.request(seq++, action.method, params);
         if (action.saveAs) saved[action.saveAs] = result;
@@ -1391,7 +1389,11 @@ async function runSide({ side, actions, syncAnchor, windowKind, timeoutSeconds, 
     await waitForExit(launchedPids, 15_000, deps);
     launchedPids = [];
     const videoPath = deps.pickTapVideo(side.frameTapDir, windowKind);
-    const intervals = motions.length ? checkRecordedMotion(videoPath, motions, deps) : [];
+    const intervals = motions.length
+      ? motionIntervals(deps.readFile(videoPath.replace(/\.mp4$/, ".frames.txt")), motions, syncAnchor.leadInSec)
+      : [];
+    if (intervals[0]?.inferred) console.warn("Legacy capture lacks timestamps. Check the inferred motion alignment manually.");
+    if (intervals.length) deps.assertMotionCoverage(videoPath, intervals);
     const anchorSec = intervals.find((interval) => interval.label === syncAnchor.label)?.startSec
       ?? measureAnchorOffsetSec({ videoPath, launchMs, anchorWallMs, deps });
     return { videoPath, anchorSec, captures, intervals };

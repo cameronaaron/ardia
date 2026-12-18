@@ -30,6 +30,7 @@ import {
   executePlan,
   getScenario,
   makeBadgePng,
+  motionIntervals,
   parseArgs,
   pickTapVideo,
 } from "./film-flow-lib.mjs";
@@ -613,6 +614,14 @@ test("motion coverage uses distinct source slots before frame tap pads a constan
   }
 });
 
+test("late redraws cannot stand in for a missing sidebar transition", () => {
+  const motions = [{ label: "expand", startMs: 2000, durationMs: 150 }];
+  const frames = Array.from({ length: 9 }, (_, i) =>
+    `${1300 + i * 17} slot ${78 + i} dropped 0 capture_unix_ms ${2300 + i * 17}`).join("\n");
+  assert.throws(() => motionIntervals(frames, motions, 0.35), /within 150ms of expand/);
+  assert.throws(() => motionIntervals("0 slot 0 dropped 0\n400 slot 24 dropped 0", motions, 0.35), /Ambiguous legacy/);
+});
+
 test("sidebar checks both bursts despite legacy writer lag and delayed input dispatch", async () => {
   assert.deepEqual(computeSyncOffsets({ beforeAnchorSec: 1.05, afterAnchorSec: 2.45, leadInSec: 0.35 }), {
     beforeTrimSec: 0.7,
@@ -703,6 +712,7 @@ test("sidebar checks both bursts despite legacy writer lag and delayed input dis
           const info = sideFramesLogs[sideIndex - 1];
           const currentSlot = Math.round((clockMs - info.firstFrameWallMs) * DEFAULT_FPS / 1000);
           if (method === "input") {
+            if (!info.inputSlots.length) info.inputSlots.push(12);
             const delay = sideIndex === 2 ? 8 : 0;
             info.inputSlots.push(...Array.from({ length: 9 }, (_, i) => currentSlot + delay + i));
           }
@@ -747,6 +757,7 @@ test("sidebar checks both bursts despite legacy writer lag and delayed input dis
     assert.equal(sync.beforeTrimSec, 0.2);
     assert.equal(sync.afterTrimSec, 1.083);
     assert.deepEqual(result.videos[0].motion.before.map((m) => m.firstCaptureAfterRequestMs), [null, null]);
+    assert.ok(result.videos[0].motion.before.every((m) => m.inferred));
     assert.deepEqual(result.videos[0].motion.after.map((m) => m.firstCaptureAfterRequestMs), [133, 133]);
 
     const filterIdx = ffmpegCalls[0].indexOf("-filter_complex");

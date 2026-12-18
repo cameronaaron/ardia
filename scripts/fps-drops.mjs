@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { hash } from "node:crypto";
-import { closeSync, constants, fstatSync, openSync, readSync, watch } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync, realpathSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { clickhouse } from "./telemetry-env.mjs";
+import { clickhouse } from "./symbols/job.mjs";
+import { telemetryEnv } from "./telemetry-env.mjs";
 
 const usage = `node scripts/fps-drops.mjs [--data-dir DIR]
 Follow local FPS drops, slow frames and suspected dead clicks with usage sharing enabled.
@@ -31,6 +32,8 @@ const validHz = (value) => Number.isFinite(value) && value >= 10 && value <= 100
 const knownClick = (window, control, reason) => clickWindows.includes(window) && controls.includes(control) && reasons.includes(reason);
 const ms = (us) => (us / 1000).toFixed(2);
 const day = (at) => new Date(at).toISOString().slice(0, 10);
+const localBytes = 8 * 1024 * 1024;
+const maxIdentities = localBytes / 64;
 
 function dataDir() {
   if (process.env.ARDIA_DATA_DIR) return process.env.ARDIA_DATA_DIR;
@@ -92,31 +95,26 @@ export function localReader(dir, emit, clock = Date.now) {
         if (same && size === prev.size && mtimeMs === prev.mtimeMs) continue;
         const append = same && size > prev.size;
         const offset = append ? prev.offset : 0;
-        const replay = append ? undefined : prev;
+        const replay = append ? undefined : prev?.seen;
         const seen = append ? prev.seen : new Map();
-        let last = prev?.last ?? start;
-        const from = Math.max(offset, size - 8 * 1024 * 1024);
+        const from = Math.max(offset, size - localBytes);
         const bytes = Buffer.allocUnsafe(size - from);
         const end = bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, from)).lastIndexOf(10) + 1;
         const readAt = clock();
         for (const line of bytes.toString("utf8", 0, end).split("\n")) {
           const record = diagnostic(line);
-          if (!record || record.at < (replay?.last ?? start) || record.at > readAt) continue;
-          if (record.at > last) {
-            seen.clear();
-            last = record.at;
-          }
+          if (!record || record.at < start || record.at > readAt) continue;
           const key = hash("sha256", line);
-          if (record.at === last && (seen.size < 2048 || seen.has(key))) seen.set(key, (seen.get(key) ?? 0) + 1);
+          if (seen.size < maxIdentities || seen.has(key)) seen.set(key, (seen.get(key) ?? 0) + 1);
           if (initial && record.at === start) continue;
-          const retained = record.at === replay?.last && replay.seen.get(key);
+          const retained = replay?.get(key);
           if (retained) {
-            replay.seen.set(key, retained - 1);
+            replay.set(key, retained - 1);
             continue;
           }
           emit(`${new Date(record.at).toISOString().slice(11, 23)}Z  ${record.text}`);
         }
-        files.set(name, { ino, dev, size, mtimeMs, offset: from + end, last, seen });
+        files.set(name, { ino, dev, size, mtimeMs, offset: from + end, seen });
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       } finally {
@@ -149,7 +147,14 @@ function follow(root) {
   console.error("Following local FPS drops, slow frames and suspected dead clicks. Requires usage sharing and a supported build. Ctrl+C stops.");
 }
 
-export async function production(query = clickhouse) {
+async function queryProduction(sql) {
+  const { CLICKHOUSE_URL: url, CLICKHOUSE_USER: user, CLICKHOUSE_PASSWORD: password } = telemetryEnv();
+  const read = clickhouse({ url, user, password, fetch: (target, options) => fetch(target, { ...options, redirect: "error" }) });
+  if (!read) throw new Error("Missing ClickHouse configuration");
+  return JSON.parse(await read(`${sql}\nFORMAT JSONCompact`)).data;
+}
+
+export async function production(query = queryProduction) {
   const rows = await query(`SELECT event, properties['window_kind'] AS surface,
     if(event = 'app_suspected_dead_click', properties['control'], properties['activity']) AS category,
     multiIf(event = 'app_suspected_dead_click', properties['reason'], event = 'app_slow_frame', '', properties['fps_source']) AS detail,
@@ -185,7 +190,7 @@ export async function production(query = clickhouse) {
   return lines.length ? ["Recorded production events over the last hour", ...lines].join("\n") : "No production FPS drops, slow frames or suspected dead clicks recorded in the last hour.";
 }
 
-if (import.meta.main) {
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === import.meta.filename) {
   const args = process.argv.slice(2);
   try {
     if (!args.length) follow(dataDir());
