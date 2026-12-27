@@ -13,10 +13,10 @@ namespace linux_site_controls {
 namespace {
 
 constexpr std::string_view kSettingTypes[] = {
-    "popups", "camera", "microphone", "location", "notifications", "sound", "autoplay", "javascript",
-    "images", "clipboard", "automaticDownloads", "cookies", "midi", "sensors", "windowManagement",
-    "localFonts", "idleDetection", "storageAccess", "fileSystem", "keyboardLock", "pointerLock",
-    "cameraPanTiltZoom",
+    "popups", "camera", "microphone", "location", "notifications", "sound", "autoplay",
+    "autoPictureInPicture", "javascript", "images", "clipboard", "automaticDownloads", "cookies", "midi",
+    "sensors", "windowManagement", "localFonts", "idleDetection", "storageAccess", "fileSystem",
+    "keyboardLock", "pointerLock", "cameraPanTiltZoom",
 };
 
 constexpr std::string_view kSettingValues[] = {"allow", "block", "ask", "default"};

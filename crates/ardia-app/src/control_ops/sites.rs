@@ -366,7 +366,7 @@ pub const METHODS: &[SocketMethod] = &[
         schema::obj(json!({
             "profile": schema::profile(),
             "origin": {"type": "string", "pattern": "^https?://[^/?#\\s]+$", "description": "An origin like https://example.com"},
-            "type": schema::one_of(&["popups", "camera", "microphone", "location", "notifications", "sound", "autoplay", "javascript", "images", "clipboard", "automaticDownloads", "cookies", "midi", "sensors", "windowManagement", "localFonts", "idleDetection", "storageAccess", "fileSystem", "keyboardLock", "pointerLock", "cameraPanTiltZoom"], "Which setting"),
+            "type": schema::one_of(&["popups", "camera", "microphone", "location", "notifications", "sound", "autoplay", "autoPictureInPicture", "javascript", "images", "clipboard", "automaticDownloads", "cookies", "midi", "sensors", "windowManagement", "localFonts", "idleDetection", "storageAccess", "fileSystem", "keyboardLock", "pointerLock", "cameraPanTiltZoom"], "Which setting"),
             "value": schema::one_of(&["allow", "block", "ask", "default"], "allow, block, ask or default")
         }), &["origin", "type", "value"])
     },

@@ -55,7 +55,7 @@ class FakeSiteEngine {
     const std::string origin = Text(request.args, "origin");
     if (request.service == "ac_site_settings_get") {
       base::DictValue settings;
-      for (const char* type : {"camera", "location", "notifications"}) {
+      for (const char* type : {"camera", "location", "notifications", "autoPictureInPicture"}) {
         auto found = exceptions_.find({origin, type});
         const bool custom = found != exceptions_.end();
         settings.Set(type, base::DictValue()
@@ -213,9 +213,11 @@ void SitePermissionRoundTrip() {
   base::Value origins = RoundTrip(engine, "sites.origins", base::DictValue());
   assert(origins.is_list() && origins.GetList().size() == 1 && origins.GetList()[0].GetString() == origin);
   assert(RoundTrip(engine, "sites.setSetting", base::DictValue().Set("origin", origin).Set("type", "camera").Set("value", "default")).is_none());
+  assert(RoundTrip(engine, "sites.setSetting", base::DictValue().Set("origin", origin).Set("type", "autoPictureInPicture").Set("value", "block")).is_none());
   base::Value revoked = RoundTrip(engine, "sites.settings", base::DictValue().Set("origin", origin));
   assert(BoolOf(*revoked.GetDict().FindDict("camera"), "isDefault"));
   assert(!BoolOf(*revoked.GetDict().FindDict("location"), "isDefault"));
+  assert(Text(*revoked.GetDict().FindDict("autoPictureInPicture"), "value") == "block");
   assert(RoundTrip(engine, "sites.reset", base::DictValue().Set("origin", origin)).is_none());
   base::Value reset = RoundTrip(engine, "sites.settings", base::DictValue().Set("origin", origin));
   assert(BoolOf(*reset.GetDict().FindDict("location"), "isDefault"));
